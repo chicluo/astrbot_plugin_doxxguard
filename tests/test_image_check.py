@@ -6,8 +6,13 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import image_check as I
+import _astrbot_stub  # noqa: E402
+
+_astrbot_stub.install()
+
+import image_check as I  # noqa: E402
 
 
 class TestParseVerdict(unittest.TestCase):

@@ -22,30 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import re
 
-_plugin_logger = None
-_fallback_logger = logging.getLogger("doxxguard")
-
-
-def _log():
-    """惰性取 AstrBot 的插件 logger。
-
-    顶层 `from astrbot.api import logger` 会触发 AstrBot 配置初始化，
-    在单元测试时把 `data/t2i_templates` 写到当前目录。惰性加载避免这个副作用，
-    也让本模块能脱离 AstrBot 单独测试。
-    """
-    global _plugin_logger
-    if _plugin_logger is not None:
-        return _plugin_logger
-    try:
-        from astrbot.api import logger as _l
-
-        _plugin_logger = _l
-    except Exception:
-        _plugin_logger = _fallback_logger
-    return _plugin_logger
+from astrbot.api import logger
 
 
 # ---------------------------------------------------------------- OCR
@@ -63,10 +42,10 @@ def _get_engine():
         from rapidocr_onnxruntime import RapidOCR
 
         _engine = RapidOCR()
-        _log().info("[doxxguard] 本地 OCR 引擎已就绪")
+        logger.info("[doxxguard] 本地 OCR 引擎已就绪")
     except Exception as e:
         _engine_failed = True
-        _log().warning(
+        logger.warning(
             f"[doxxguard] 本地 OCR 不可用（{type(e).__name__}: {e}），"
             "图片检测将退化为仅视觉模型"
         )
@@ -89,7 +68,7 @@ def ocr_image_sync(path: str) -> tuple[str, float]:
     try:
         result, _ = eng(path)
     except Exception as e:
-        _log().warning(f"[doxxguard] OCR 失败：{type(e).__name__}: {e}")
+        logger.warning(f"[doxxguard] OCR 失败：{type(e).__name__}: {e}")
         return "", 0.0
     if not result:
         return "", 0.0

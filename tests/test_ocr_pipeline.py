@@ -12,9 +12,14 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import image_check as I
-import text_rules as T
+import _astrbot_stub  # noqa: E402
+
+_astrbot_stub.install()
+
+import image_check as I  # noqa: E402
+import text_rules as T  # noqa: E402
 
 SAMPLE = Path(os.environ.get("DOXXGUARD_TEST_IMAGE", "")) if os.environ.get(
     "DOXXGUARD_TEST_IMAGE"

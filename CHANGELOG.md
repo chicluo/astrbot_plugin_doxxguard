@@ -2,6 +2,18 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，版本号为 PEP 440 格式。
 
+## [0.1.0b3] - 2026-12-10
+
+### 修复
+
+- **合规问题**：`image_check.py` 之前引入了 Python 内置 `logging` 模块并自建
+  `logging.getLogger("doxxguard")` 作为回退日志器。AstrBot 插件规范要求 logger
+  **只能**从 `astrbot.api` 导入，禁止使用内置 logging 模块。现已改为
+  `from astrbot.api import logger`，回退逻辑全部移除。
+- 测试环境因此需要 AstrBot 才能 import：新增 `tests/_astrbot_stub.py`，
+  在无 AstrBot 的环境（如 CI）里注册假的 `astrbot.api.logger`。
+  **这只是测试用的 shim，插件代码本身不含任何内置 logging。**
+
 ## [0.1.0b2] - 2026-12-10
 
 ### 变更

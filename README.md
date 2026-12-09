@@ -63,12 +63,28 @@ uv pip install rapidocr-onnxruntime
 
 ### 依赖说明
 
+`requirements.txt` 只声明必需依赖：
+
+```
+rapidocr-onnxruntime>=1.4.0
+```
+
+它会自动带上这几项：
+
 | 包 | 用途 | 大小 |
 |---|---|---|
 | `rapidocr-onnxruntime` | OCR 引擎 + 模型 | ~14 MB |
 | `onnxruntime` | 推理运行时（AstrBot 通常已装） | - |
 | `opencv-python` | 图像处理 | ~46 MB |
 | `pyclipper` / `shapely` | 文本框后处理 | ~2 MB |
+
+> **升级注意**：AstrBot 用 `uv tool install --force` 升级时会重建整个 Python 环境，
+> 不在 astrbot 自身依赖树里的包会全部丢失。升级后请重新执行
+> `uv pip install rapidocr-onnxruntime`，否则插件会降级为「只有文字检测，图片不工作」
+> （日志里有 `本地 OCR 不可用` 的 warning，但不影响插件加载）。
+
+视觉模型是可选的，不装任何包——复用 AstrBot 已有的 provider。
+在配置里填 `vision_provider_id` 即可，留空则只用 OCR。
 
 ## 配置
 

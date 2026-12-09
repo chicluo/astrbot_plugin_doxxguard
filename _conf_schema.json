@@ -93,8 +93,8 @@
   "act_mute_seconds": {
     "description": "act 模式下禁言秒数",
     "type": "int",
-    "default": 600,
-    "hint": "主要处置手段。0=不禁言；最大 2592000（30 天），超过会被自动截断到 30 天。"
+    "default": 0,
+    "hint": "默认 0（关闭）。确认误报率可接受后再设，单位秒，最大 2592000（30 天）。规则误判会禁言真实群友，务必谨慎开启。"
   },
   "platform_credentials": {
     "description": "各实例的 AppID/Secret（可选）",

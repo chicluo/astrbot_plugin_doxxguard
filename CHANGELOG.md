@@ -2,6 +2,23 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，版本号为 PEP 440 格式。
 
+## [0.1.0b2] - 2026-12-10
+
+### 变更
+
+- **`act_mute_seconds` 默认值改为 0（禁用）**。之前默认 600 秒，意味着只把
+  `action_mode` 切成 `act` 就会顺带开启 10 分钟禁言。规则一旦误判，群友会被
+  无故禁言——这个代价太高，改为必须显式设置时长才生效。
+- 新增 `export_report.py`：把 `events.jsonl` 导出成**可直接粘贴到 issue 的脱敏摘要**。
+  openid、群号、发送者全部移除，原文与 OCR 文字里的号码打码。
+  用法：`python export_report.py --limit 20 --out report.txt`
+
+### 修复
+
+- `requirements.txt` 之前误写成了 Markdown 说明文档，导致安装器解析失败
+  （插件市场审核报 `runtime` 阶段失败、多行 high 告警）。
+  现改为标准 PEP 508 声明，说明文字移入 README。
+
 ## [0.1.0b1] - 2026-12-10
 
 首个公开测试版。**建议先在 `notify` 模式下观察一段时间再启用自动处置。**

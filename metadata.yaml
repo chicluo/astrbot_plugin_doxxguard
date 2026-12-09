@@ -1,0 +1,17 @@
+name: astrbot_plugin_doxxguard
+display_name: 开盒防护 · 群聊隐私内容拦截
+author: chicluo
+version: 0.1.0
+desc: 拦截群内「开盒」类消息（非法获取、传播他人身份证/住址/手机号等隐私信息），文本与图片双通道检测，支持私聊告警与自动处置
+short_desc: 开盒消息拦截：文本规则 + 视觉模型识图，命中后告警/撤回/禁言/踢人
+repo: https://github.com/chicluo/astrbot_plugin_doxxguard
+category: utilities
+license: AGPL-3.0
+astrbot_version: ">=4.10.0"
+support_platforms:
+  - qq_official
+tags:
+  - 内容安全
+  - 群管
+  - 开盒
+  - 隐私保护

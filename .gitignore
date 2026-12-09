@@ -1,0 +1,26 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# AstrBot 运行时产物绝不能被带进来（含 openid / secret / 配置）
+data/
+plugin_data/
+
+# 本机部署工具，含本机绝对路径与真实 openid，不进开源仓库
+install.py
+scan_secrets.py
+
+# 运行期产物
+_sample.json
+_sample.out.txt
+_test.out.txt
+_t*.txt
+_dump.json
+_probe*.py
+_probe*.json
+_probe*.txt
+events.jsonl
+*.log

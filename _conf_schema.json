@@ -1,0 +1,105 @@
+{
+  "group_scope": {
+    "description": "作用群列表",
+    "type": "list",
+    "default": [
+      "0"
+    ],
+    "hint": "填群 openid；[\"0\"] 表示所有群；空列表表示不启用。"
+  },
+  "action_mode": {
+    "description": "处置模式",
+    "type": "string",
+    "default": "notify",
+    "hint": "notify=只私聊告警不处置（建议先跑一周看误报）；act=自动撤回/禁言/踢人。"
+  },
+  "owner_openids": {
+    "description": "管理员/主人 openid",
+    "type": "list",
+    "default": [],
+    "hint": "这些人不受检测。qq_official 下是 openid，不是 QQ 号。"
+  },
+  "alert_umo": {
+    "description": "告警推送目标 UMO",
+    "type": "string",
+    "default": "",
+    "hint": "形如 <平台实例ID>:FriendMessage:<你的openid>，例如 default_XXXXXXXX:FriendMessage:XXXXXXXXXXXXXXXX。"
+  },
+  "alert_openids": {
+    "description": "按实例配告警 openid",
+    "type": "dict",
+    "default": {},
+    "hint": "openid 按机器人维度生成，多个实例要分别配对，例如 {\"default_XXXXXXXX\":\"你的openid\"}。"
+  },
+  "text_rules": {
+    "description": "文本检测规则",
+    "type": "dict",
+    "default": {
+      "id_card": true,
+      "phone": true,
+      "bank_card": false,
+      "express": false
+    },
+    "hint": "id_card=身份证号；phone=手机号；bank_card=16-19位卡号（误报偏高，默认关）；express=快递单号。"
+  },
+  "medium_counts": {
+    "description": "中风险项单独判违规",
+    "type": "bool",
+    "default": false,
+    "hint": "关闭时，银行卡号/快递单号这类中风险项必须与其他特征共现才算违规。"
+  },
+  "image_enable": {
+    "description": "启用图片审核",
+    "type": "bool",
+    "default": true,
+    "hint": "图片先走本地 OCR（零成本），再按需叠加视觉模型。"
+  },
+  "ocr_enable": {
+    "description": "用本地 OCR 识别图中文字",
+    "type": "bool",
+    "default": true,
+    "hint": "需要安装 rapidocr-onnxruntime。社工库广告、证件截图、快递单这类文字型图片靠它识别，单张约 2-3 秒。"
+  },
+  "ocr_min_confidence": {
+    "description": "OCR 最低置信度",
+    "type": "float",
+    "default": 0.5,
+    "hint": "平均置信度低于此值就不做判断，避免把糊图识别出的乱码当真。"
+  },
+  "vision_provider_id": {
+    "description": "视觉模型 provider ID（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "留空则只用 OCR。填了会额外调用视觉模型，能识别「没有文字的照片」（如手持身份证自拍），但每条图都产生 API 调用费用。"
+  },
+  "max_images_per_message": {
+    "description": "单条消息最多审核几张图",
+    "type": "int",
+    "default": 2,
+    "hint": "默认 2，防止一次发一堆图导致 OCR 排队。"
+  },
+  "user_cooldown_seconds": {
+    "description": "同一用户检查冷却（秒）",
+    "type": "int",
+    "default": 60,
+    "hint": "冷却期内同一人的后续消息不再检查，避免刷屏时频繁调模型。"
+  },
+  "act_recall": {
+    "description": "act 模式下撤回消息",
+    "type": "bool",
+    "default": true,
+    "hint": "需要机器人是群管理员。"
+  },
+  "act_mute_seconds": {
+    "description": "act 模式下禁言秒数",
+    "type": "int",
+    "default": 600,
+    "hint": "主要处置手段。0=不禁言；最大 2592000（30 天），超过会被自动截断到 30 天。"
+  },
+  "platform_credentials": {
+    "description": "各实例的 AppID/Secret（可选）",
+    "type": "dict",
+    "default": {},
+    "hint": "留空则复用适配器已认证的客户端。仅当适配器内部不可用、需要自取 token 时才填，例如 {\"default_XXXXXXXX\":{\"appid\":\"...\",\"secret\":\"...\"}}。"
+  }
+}

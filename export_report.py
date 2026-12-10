@@ -3,25 +3,33 @@
 
 为什么需要它
 ------------
-`events.jsonl` 里有 openid 和原文，直接贴到 GitHub issue 会泄露群成员信息。
-这个脚本把敏感字段全部替换掉，只留下判断违规所需的信息：
+`events.jsonl` 里有 openid、会话 ID、消息原文、OCR 全文，直接贴到 GitHub issue
+会泄露群成员信息。这个脚本只输出**判断违规所需的最小信息**，其余一律丢弃。
 
-- openid / 群 openid → 固定占位符
-- 消息原文 → 只保留命中的片段，且已脱敏
-- 号码 → 保留首尾各 3 位
+脱敏策略（白名单，不是打码）
+----------------------------
+- 只输出**命中的规则名**与**严重级别**，不输出规则匹配到的具体内容
+- 图片只输出**类别**与**OCR 置信度**，不输出图中文字
+- 消息原文只输出**长度与特征摘要**（如「含 2 个手机号」），不输出原文
+- 会话/用户/群 ID 全不输出
+
+> 之前版本只对号码打码、保留原文，姓名/住址/OCR 文本仍会泄漏——这是审核驳回的原因。
 
 用法：
 
-    python export_report.py                      # 导出最近 20 条
-    python export_report.py --limit 50           # 最近 50 条
-    python export_report.py --out report.txt     # 写到文件
+    python export_report.py                       # 导出最近 20 条
+    python export_report.py --limit 50
+    python export_report.py --out report.txt
+    python export_report.py --with-verdict        # 额外输出 human 判断建议（不含原文）
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 DEFAULT_SOURCE = (
@@ -33,61 +41,70 @@ DEFAULT_SOURCE = (
     / "events.jsonl"
 )
 
-
-import re
-
-# 直接对原文里的号码做脱敏，避免整串身份证/手机号被贴出去
-_NUM_PATTERNS = (
-    # 18 位身份证
-    (re.compile(r"\b[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])"
-                r"(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b"), 3),
-    # 15 位老身份证
-    (re.compile(r"\b[1-9]\d{5}\d{2}(?:0[1-9]|1[0-2])"
-                r"(?:0[1-9]|[12]\d|3[01])\d{3}\b"), 3),
-    # 手机号
-    (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), 3),
-    # 16-19 位长数字
-    (re.compile(r"(?<!\d)\d{16,19}(?!\d)"), 3),
-)
+# 只用来统计「原文里有什么类型的敏感信息」，不输出任何原文
+_PROBE_PATTERNS = {
+    "身份证号": re.compile(
+        r"\b[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])"
+        r"(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b"
+    ),
+    "手机号": re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
+    "长数字": re.compile(r"(?<!\d)\d{16,19}(?!\d)"),
+}
 
 
-def _mask_numbers(text: str) -> str:
-    """把文本里的长号码打码，只保留首尾各 keep 位。"""
+def _describe_text(text: str) -> dict:
+    """只描述文本特征，不泄露内容。"""
     if not text:
-        return ""
-
-    def repl(m, keep: int):
-        s = m.group()
-        if len(s) <= keep * 2:
-            return "*" * len(s)
-        return s[:keep] + "*" * (len(s) - keep * 2) + s[-keep:]
-
-    out = text
-    for pat, keep in _NUM_PATTERNS:
-        out = pat.sub(lambda m, k=keep: repl(m, k), out)
-    return out
+        return {"长度": 0, "含": []}
+    found = [name for name, pat in _PROBE_PATTERNS.items() if pat.search(text)]
+    return {"长度": len(text), "含": found}
 
 
 def _safe(obj) -> dict:
-    """保留判断所需字段，抹掉所有身份信息。"""
-    return {
-        "命中类型": [h.get("kind") for h in (obj.get("hits") or [])],
-        "级别": [h.get("severity") for h in (obj.get("hits") or [])],
-        "命中片段": [h.get("detail") for h in (obj.get("hits") or [])],
-        "原文": _mask_numbers((obj.get("text") or "")[:200]),
-        "图片": [
+    """白名单输出：只有规则名、级别、类别、置信度，没有任何原始内容。"""
+    imgs = []
+    for im in obj.get("images") or []:
+        imgs.append(
             {
                 "来源": im.get("source"),
                 "类别": im.get("category"),
-                "说明": im.get("detail"),
                 "OCR置信度": im.get("ocr_conf"),
-                "图中文字": _mask_numbers((im.get("text") or "")[:300]),
+                # 只给字符数，不给内容
+                "OCR字符数": len(im.get("text") or ""),
             }
-            for im in (obj.get("images") or [])
-        ],
+        )
+
+    return {
+        "命中类型": [h.get("kind") for h in (obj.get("hits") or [])],
+        "级别": [h.get("severity") for h in (obj.get("hits") or [])],
+        "文本特征": _describe_text(obj.get("text") or ""),
+        "图片": imgs,
         "模式": obj.get("mode"),
+        # 动作里只有 recall:ok / mute:ok:600 这类，无敏感内容
         "动作": obj.get("actions"),
     }
+
+
+def _summary(rows: list[dict]) -> str:
+    """汇总统计，方便快速判断误报率。"""
+    kinds = Counter()
+    severities = Counter()
+    modes = Counter()
+    for r in rows:
+        for h in r.get("hits") or []:
+            kinds[h.get("kind")] += 1
+            severities[h.get("severity")] += 1
+        modes[r.get("mode")] += 1
+    return json.dumps(
+        {
+            "条数": len(rows),
+            "命中类型分布": dict(kinds),
+            "级别分布": dict(severities),
+            "模式分布": dict(modes),
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
 def main() -> int:
@@ -95,6 +112,11 @@ def main() -> int:
     ap.add_argument("--source", default=str(DEFAULT_SOURCE), help="events.jsonl 路径")
     ap.add_argument("--limit", type=int, default=20, help="取最近几条")
     ap.add_argument("--out", help="写到文件而不是 stdout")
+    ap.add_argument(
+        "--with-verdict",
+        action="store_true",
+        help="额外输出误报判断建议（仍然不含原文）",
+    )
     args = ap.parse_args()
 
     src = Path(args.source)
@@ -114,14 +136,28 @@ def main() -> int:
             continue
 
     rows = rows[-args.limit :]
+
     out_lines = [
-        "# 开盒防护 · 命中摘要（已脱敏，可直接粘贴到 issue）",
-        "# openid、群号、发送者已全部移除；号码仅保留首尾",
+        "# 开盒防护 · 命中摘要（白名单脱敏，可直接粘贴到 issue）",
+        "# 只含规则名/级别/特征描述；不含 openid、群号、原文、OCR 文本",
+        "",
+        "## 汇总",
+        "```json",
+        _summary(rows),
+        "```",
         "",
     ]
+
     for i, r in enumerate(rows, 1):
         out_lines.append(f"## 第 {i} 条")
+        out_lines.append("```json")
         out_lines.append(json.dumps(_safe(r), ensure_ascii=False, indent=2))
+        out_lines.append("```")
+        if args.with_verdict:
+            kinds = [h.get("kind") for h in (r.get("hits") or [])]
+            high = any(h.get("severity") == "high" for h in (r.get("hits") or []))
+            verdict = "疑似误报（请人工确认）" if not high else "规则判定为高置信"
+            out_lines.append(f"> 判断建议：{verdict}；命中 {kinds}")
         out_lines.append("")
 
     text = "\n".join(out_lines)

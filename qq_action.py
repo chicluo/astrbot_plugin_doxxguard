@@ -205,10 +205,15 @@ class QQGroupActions:
           ``40103009 请求参数mute_expire_at无效``
         """
         path = f"/v2/groups/{group_openid}/restrict_chat_setting"
-        expire = time.strftime(
-            "%Y-%m-%dT%H:%M:%S+08:00",
-            time.localtime(time.time() + max(1, min(seconds, 30 * 86400))),
+        # 必须用带真实时区的 datetime：之前用 time.localtime() 拼死 "+08:00"，
+        # 在 UTC 环境下（容器/服务器）会把本地时间当成本地时区，实际提前 8 小时到期。
+        from datetime import datetime, timedelta, timezone
+
+        expire_dt = datetime.now(timezone.utc) + timedelta(
+            seconds=max(1, min(seconds, 30 * 86400))
         )
+        # RFC 3339，带真实 UTC 偏移（Z 也可以，这里用 +00:00 更明确）
+        expire = expire_dt.isoformat(timespec="seconds")
         payload = {
             "members": [
                 {

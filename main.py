@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
 
@@ -73,6 +74,80 @@ class DoxxGuard(star.Star):
         # (platform_id, member_openid) -> 上次检查的时间戳
         self._cooldown: dict[tuple[str, str], float] = {}
         self._actions: dict[str, qq_action.QQGroupActions] = {}
+        # 工作量统计：notify 模式只记命中，看不到「到底检查了多少」，
+        # 无法判断 OCR 是否在跑、成本多大。这里累计计数器，定期打日志。
+        self._stats: dict[str, float] = {}
+        self._stats_task: asyncio.Task | None = None
+        # (platform_id, group_id) -> {"admin": True/False/None, "full": bool, "ts": float}
+        # admin 要发 HTTP 探测，按 TTL 缓存；full 一旦为真就一直为真。
+        self._caps: dict[tuple[str, str], dict] = {}
+
+    # ------------------------------------------------------------ 统计
+    def _bump(self, key: str, value: float = 1) -> None:
+        self._stats[key] = self._stats.get(key, 0) + value
+
+    async def initialize(self) -> None:
+        if not self._cfg("stats_enable", True):
+            logger.info("[doxxguard] 工作量统计未启用")
+            return
+        self._stats_task = asyncio.create_task(self._stats_loop())
+        logger.info("[doxxguard] 工作量统计已启动（白天 30 分钟 / 夜间 2 小时）")
+
+    async def terminate(self) -> None:
+        task = getattr(self, "_stats_task", None)
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._stats_task = None
+
+    @staticmethod
+    def _next_interval(hour: int) -> int:
+        """按时段决定下次统计间隔（秒）。
+
+        白天 08:00-24:00 半小时一次，夜间 00:00-08:00 两小时一次。
+        夜里群里基本没人，打得勤只是刷日志。
+        """
+        return 1800 if 8 <= hour < 24 else 7200
+
+    async def _stats_loop(self) -> None:
+        # 启动后先等一个完整周期，避免刚重启就打一堆 0
+        await asyncio.sleep(60)
+        while True:
+            try:
+                hour = int(time.strftime("%H"))
+                await asyncio.sleep(self._next_interval(hour))
+                self._dump_stats()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("[doxxguard] 统计循环异常")
+                await asyncio.sleep(600)
+
+    def _dump_stats(self) -> None:
+        s = self._stats
+        if not s:
+            logger.info("[doxxguard] 本轮统计：无检查（冷却期内或群不活跃）")
+            return
+        text_n = int(s.get("text", 0))
+        img_n = int(s.get("img", 0))
+        ocr_ms = s.get("ocr_ms", 0.0)
+        ocr_ok = int(s.get("ocr_ok", 0))
+        avg = ocr_ms / ocr_ok if ocr_ok else 0
+        fwd_t = int(s.get("fwd_text", 0))
+        fwd_i = int(s.get("fwd_img", 0))
+        logger.info(
+            "[doxxguard] 本轮统计："
+            f"文本 {text_n} 条（命中 {int(s.get('text_hit', 0))}） | "
+            f"图片 {img_n} 张（OCR 成功 {ocr_ok}，失败 {int(s.get('ocr_fail', 0))}，"
+            f"低置信 {int(s.get('ocr_lowconf', 0))}，命中 {int(s.get('img_hit', 0))}）| "
+            f"OCR 平均 {avg:.0f} ms 总计 {ocr_ms / 1000:.1f} s | "
+            f"合并转发 {fwd_t} 条/{fwd_i} 图 | "
+            f"冷却跳过 {int(s.get('cool', 0))} | 处置 {int(s.get('acted', 0))}"
+        )
+        self._stats = {}
 
     # ------------------------------------------------------------ 配置
     def _cfg(self, key, default=None):
@@ -120,6 +195,84 @@ class DoxxGuard(star.Star):
         self._actions[pid] = inst
         return inst
 
+    # -------------------------------------------------- 群能力（管理员/全量）
+    #: 管理员探测结果的缓存时长（秒）。群主可能撤销管理员，所以要定期重查。
+    _CAP_TTL = 600
+
+    @staticmethod
+    def _is_at_bot(event: AstrMessageEvent) -> bool:
+        """这条群消息是不是 @ 了本机器人。
+
+        QQ 的 `mentions` 里带 `is_you=True` 的那条就是 @ 本 bot。
+        拿不到 mentions 时按「是 @ 消息」处理——宁可少判一个群能用，
+        也不要把 @ 消息误当成「全量已开」的证据。
+
+        Args:
+            event: 群消息事件。
+
+        Returns:
+            是否 @ 了本机器人。
+        """
+        raw = getattr(event.message_obj, "raw_message", None)
+        mentions = getattr(raw, "mentions", None)
+        if not isinstance(mentions, list):
+            return True
+        for m in mentions:
+            try:
+                if getattr(m, "is_you", False):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    async def _group_capability(
+        self, event: AstrMessageEvent, pid: str, group_id: str
+    ) -> tuple[bool | None, bool]:
+        """判断这个群现在能不能用本插件。
+
+        两个前提缺一不可：
+
+        1. **bot 是群管理员**：撤回和禁言都要求管理员，不是管理员的话检测到
+           也处置不了，告警只会让主人干着急。用 `restrict_chat_setting` 的
+           GET 探测（非管理员返回 11310），结果按 `_CAP_TTL` 缓存。
+        2. **群已开启「接收所有消息」**：没开的话 bot 只能收到 @ 它的消息，
+           等于看不到群聊。判断方式是**收到一条不带 @bot 的群消息**——
+           这只有全量模式下才可能发生，属于可靠的单向推断。
+
+        Args:
+            event: 群消息事件。
+            pid: 平台实例 ID。
+            group_id: 群 openid。
+
+        Returns:
+            (is_admin, full_message)。is_admin 为 None 表示无法确认。
+        """
+        key = (pid, group_id)
+        cap = self._caps.get(key)
+        if cap is None:
+            cap = {"admin": None, "full": False, "ts": 0.0}
+            self._caps[key] = cap
+
+        if not cap["full"] and not self._is_at_bot(event):
+            cap["full"] = True
+            logger.info(
+                f"[doxxguard] 群 {group_id[:8]}… 已开启全量消息（收到非 @ 消息）"
+            )
+
+        now = time.time()
+        if cap["admin"] is None or now - cap["ts"] > self._CAP_TTL:
+            api = self._action_api(event)
+            admin = await api.is_bot_admin(group_id)
+            if admin is not None:
+                if admin != cap["admin"]:
+                    logger.info(
+                        f"[doxxguard] 群 {group_id[:8]}… 机器人管理员身份 = {admin}"
+                    )
+                cap["admin"] = admin
+            cap["ts"] = now
+
+        return cap["admin"], cap["full"]
+
     # ------------------------------------------------------------ 主流程
     @filter.event_message_type(filter.EventMessageType.ALL, priority=60)
     async def guard(self, event: AstrMessageEvent):
@@ -141,6 +294,34 @@ class DoxxGuard(star.Star):
         if not self._in_scope(event):
             logger.debug(f"[doxxguard] 跳过：群不在作用范围 {group_id}")
             return
+
+        # --- 前置能力校验 ---
+        # bot 不是管理员 / 群没开「接收所有消息」，就不做任何事。
+        # 这两种情况下检测出来也处置不了，告警只会变成噪音；干脆连检测都省了。
+        need_admin = bool(self._cfg("require_bot_admin", True))
+        need_full = bool(self._cfg("require_full_message", True))
+        if need_admin or need_full:
+            try:
+                is_admin, full_msg = await self._group_capability(
+                    event, pid, group_id
+                )
+            except Exception:
+                logger.exception("[doxxguard] 群能力探测异常")
+                return
+            if need_admin and is_admin is not True:
+                self._bump("skip_not_admin")
+                logger.debug(
+                    f"[doxxguard] 跳过 {group_id[:8]}…："
+                    f"机器人不是管理员（{is_admin}）"
+                )
+                return
+            if need_full and not full_msg:
+                self._bump("skip_no_full")
+                logger.debug(
+                    f"[doxxguard] 跳过 {group_id[:8]}…：尚未确认全量消息"
+                )
+                return
+
         if not sender:
             return
         owners = self._owner_ids()
@@ -148,36 +329,57 @@ class DoxxGuard(star.Star):
             logger.debug(f"[doxxguard] 跳过：发送者豁免 {sender[:12]}…")
             return
 
-        # 冷却：**进入检查前就记时间**，否则每条消息每张图都会跑 OCR。
-        # 之前写成「命中后才记」，等于没节流。
+        # 冷却**只拦图片检查**，不拦文本。
+        # 文本规则是纯正则，单条毫秒级；连文本一起跳过的话，开盒的人连发
+        # 十条只有第一条被查，后面全是盲区——漏判比误判更隐蔽。
         ck = (pid, sender)
         cooldown = int(self._cfg("user_cooldown_seconds", 60) or 60)
         now = time.time()
-        if now - self._cooldown.get(ck, 0) < cooldown:
-            return
-        self._cooldown[ck] = now
-        self._prune_cooldown(now, cooldown)
+        skip_images = now - self._cooldown.get(ck, 0) < cooldown
+        if skip_images:
+            self._bump("cool")
+        else:
+            self._cooldown[ck] = now
+            self._prune_cooldown(now, cooldown)
 
         hits = []
+        opts = self._cfg("text_rules", {}) or {}
+
+        # --- 合并转发 / 并行消息展开 ---
+        # AstrBot 的 qq_official 适配器只展开 103（引用），
+        # 101/102 的正文和图片全在 msg_elements 嵌套里，不自己挖就漏检。
+        fwd_text, fwd_images = ("", [])
+        if self._cfg("forward_expand", True):
+            try:
+                fwd_text, fwd_images = self._extract_nested(event)
+            except Exception:
+                logger.exception("[doxxguard] 合并转发展开异常")
+                fwd_text, fwd_images = "", []
+            if fwd_text:
+                self._bump("fwd_text")
+                text = f"{text}\n{fwd_text}" if text else fwd_text
+            if fwd_images:
+                self._bump("fwd_img", len(fwd_images))
 
         # --- 文本 ---
-        opts = self._cfg("text_rules", {}) or {}
+        self._bump("text")
         try:
-            hits.extend(
-                text_rules.check_text(
-                    text,
-                    id_card=opts.get("id_card", True),
-                    phone=opts.get("phone", True),
-                    bank_card=opts.get("bank_card", False),
-                    express=opts.get("express", False),
-                )
+            text_hits = text_rules.check_text(
+                text,
+                id_card=opts.get("id_card", True),
+                phone=opts.get("phone", True),
+                bank_card=opts.get("bank_card", False),
+                express=opts.get("express", False),
             )
+            hits.extend(text_hits)
+            if text_hits:
+                self._bump("text_hit")
         except Exception:
             logger.exception("[doxxguard] 文本规则异常")
 
         # --- 图片 ---
         image_verdicts = []
-        if self._cfg("image_enable", True):
+        if self._cfg("image_enable", True) and not skip_images:
             try:
                 images = [
                     c for c in event.get_messages() if isinstance(c, Image)
@@ -196,6 +398,19 @@ class DoxxGuard(star.Star):
                 image_verdicts.append(verdict)
                 hits.extend(verdict.get("_hits", []))
 
+            # 转发里的图片：普通图片用掉额度后，剩下的给转发图
+            remain = limit - min(len(images), limit)
+            for url in fwd_images[: max(0, remain)]:
+                try:
+                    verdict = await self._check_image_url(url, opts)
+                except Exception:
+                    logger.exception("[doxxguard] 转发图片检查异常")
+                    continue
+                if verdict is None:
+                    continue
+                image_verdicts.append(verdict)
+                hits.extend(verdict.get("_hits", []))
+
         violation = text_rules.is_violation(
             hits, allow_medium_only=bool(self._cfg("medium_counts", False))
         )
@@ -204,6 +419,7 @@ class DoxxGuard(star.Star):
 
         try:
             await self._handle(event, hits, image_verdicts)
+            self._bump("acted")
         except Exception:
             logger.exception("[doxxguard] 处置流程异常")
 
@@ -215,6 +431,147 @@ class DoxxGuard(star.Star):
         for k in [k for k, t in self._cooldown.items() if now - t > ttl]:
             self._cooldown.pop(k, None)
 
+    # ------------------------------------------------ 合并转发 / 引用展开
+    # QQ 官方协议里 message_type 有这几种：
+    #   0 普通文本 / 3 结构化卡片 / 101 并行消息 / 102 聊天记录 / 103 引用消息
+    # AstrBot 的 qq_official 适配器**只处理 103**，而且只读 msg_elements[0]。
+    # 合并转发（102）的正文和图片全在 msg_elements 的嵌套结构里，
+    # 不自己展开的话，插件收到的只是一条空消息或占位文本 → 完全漏检。
+
+    #: 需要递归展开的消息类型
+    _NESTED_MESSAGE_TYPES = (101, 102)
+    #: 递归深度上限，防止畸形数据打爆栈
+    _MAX_FORWARD_DEPTH = 6
+    #: 图片后缀。attachments 里的元素可能既没有 content_type 也没有
+    #: filename（实测平台只给 url），这时只能靠 URL 后缀判断。
+    _IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
+
+    @staticmethod
+    def _field(obj, name, default=None):
+        """msg_elements 里的元素可能是 dict，也可能是 botpy 的对象。"""
+        if isinstance(obj, dict):
+            return obj.get(name, default)
+        return getattr(obj, name, default)
+
+    def _walk_elements(self, elements, depth=0):
+        """递归提取 msg_elements 里的文本与图片 URL。
+
+        Returns:
+            (texts, image_urls) —— texts 是各段文本，images 是附件 URL。
+        """
+        texts: list[str] = []
+        images: list[str] = []
+        if depth > self._MAX_FORWARD_DEPTH or not elements:
+            return texts, images
+
+        for el in elements:
+            content = self._field(el, "content")
+            if content:
+                s = str(content).strip()
+                if s:
+                    texts.append(s)
+
+            atts = self._field(el, "attachments")
+            if isinstance(atts, list):
+                for att in atts:
+                    url = self._field(att, "url")
+                    if not url:
+                        continue
+                    ctype = str(self._field(att, "content_type") or "").lower()
+                    fname = str(self._field(att, "filename") or "").lower()
+                    # 平台常常只给 url，content_type / filename 都没有，
+                    # 这时只能看 URL 后缀（去掉 query，别被 ?rkey= 干扰）。
+                    bare = str(url).lower().split("?")[0]
+                    if (
+                        ctype.startswith("image")
+                        or fname.endswith(self._IMAGE_EXTS)
+                        or bare.endswith(self._IMAGE_EXTS)
+                    ):
+                        images.append(str(url))
+
+            # 嵌套：101 并行消息 / 102 聊天记录可能再套下一层
+            nested = self._field(el, "msg_elements")
+            if isinstance(nested, list) and nested:
+                sub_texts, sub_images = self._walk_elements(nested, depth + 1)
+                texts.extend(sub_texts)
+                images.extend(sub_images)
+
+        return texts, images
+
+    def _extract_nested(self, event):
+        """从原始事件里取出合并转发的文本与图片。
+
+        只处理 AstrBot 自己没展开的类型（101/102）。两条路都走：
+
+        1. `msg_elements` 有值 → 递归展开（部分场景平台确实会下发）。
+        2. `msg_elements` 为空 → 从 `content` 文本里解析。**这是实测的主路径**：
+           平台把正文写成 `[消息内容] xxx`、附件写成 `[附件N] … URL:…`，
+           全塞在一段纯文本里，数组字段是空的。
+
+        Returns:
+            (text, image_urls) —— 没有嵌套内容时返回 ("", [])。
+        """
+        try:
+            raw = getattr(event.message_obj, "raw_message", None)
+        except Exception:
+            return "", []
+        if raw is None:
+            return "", []
+
+        try:
+            mtype = int(getattr(raw, "message_type", 0) or 0)
+        except (TypeError, ValueError):
+            mtype = 0
+
+        if mtype not in self._NESTED_MESSAGE_TYPES:
+            return "", []
+
+        elements = getattr(raw, "msg_elements", None)
+        texts: list[str] = []
+        images: list[str] = []
+        if elements:
+            texts, images = self._walk_elements(elements)
+
+        content = getattr(raw, "content", "") or ""
+        if content:
+            body = self._content_body(content)
+            if body:
+                texts.append(body)
+            for url in image_check.extract_embedded_image_urls(content):
+                if url not in images:
+                    images.append(url)
+
+        return "\n".join(texts), images
+
+    #: 骨架文本里真正的消息内容行，例如 `[消息内容] 谁要迫害他？`
+    _CONTENT_LINE_RE = re.compile(r"^\[消息内容\]\s*(.+)$", re.M)
+
+    @classmethod
+    def _content_body(cls, text: str) -> str:
+        """从合并转发的骨架文本里挑出真正的消息内容。
+
+        平台给的 content 长这样：
+
+            [群聊的聊天记录]
+            === 消息 5 ===
+            [消息内容] 谁要迫害他？
+            [发送者] QQ用户
+            [附件1] 类型:图片 文件名:x.jpg 尺寸:864x1920 大小:118.5KB URL:https://…
+
+        `=== 消息 N ===`、`[发送者]`、`[附件N]` 都是结构标记，没有检测价值；
+        原样丢给正则还会被 URL 里的字母数字干扰（比如凑出 11 位数字）。
+        所以只取 `[消息内容]` 后面的部分。
+
+        Args:
+            text: 原始 content。
+
+        Returns:
+            拼接后的正文；没有 `[消息内容]` 标记时退回原文。
+        """
+        parts = [m.group(1).strip() for m in cls._CONTENT_LINE_RE.finditer(text or "")]
+        body = "\n".join(p for p in parts if p)
+        return body or (text or "")
+
     async def _check_one_image(self, comp, event, text_opts) -> dict | None:
         """检查一张图片：先本地 OCR，再按需叠加视觉模型。
 
@@ -225,22 +582,54 @@ class DoxxGuard(star.Star):
         except Exception as e:
             logger.debug(f"[doxxguard] 图片取本地路径失败：{e}")
             return None
+        return await self._analyze_image(
+            path, getattr(comp, "url", "") or "", text_opts
+        )
+
+    async def _check_image_url(self, url: str, text_opts) -> dict | None:
+        """按 URL 检查图片（用于合并转发里的附件）。
+
+        合并转发（message_type=102）的图片只以 URL 形式下发给 bot，
+        没有现成的 Image 组件，得自己下载成临时文件再 OCR。
+        """
+        if not url:
+            return None
+        try:
+            comp = Image.fromURL(url)
+            path = await comp.convert_to_file_path()
+        except Exception as e:
+            logger.debug(f"[doxxguard] 转发图片下载失败：{type(e).__name__}: {e}")
+            return None
+        return await self._analyze_image(path, url, text_opts)
+
+    async def _analyze_image(
+        self, path: str, url: str, text_opts
+    ) -> dict | None:
+        """对一张已经落盘的图片跑 OCR / 视觉模型。"""
 
         verdict: dict = {
             "source": [],
             "category": "none",
             "detail": "",
             "text": "",
-            "url": getattr(comp, "url", "") or "",
+            "url": url,
             "_hits": [],
         }
 
         # 1) 本地 OCR：把图里的字抠出来，走文本规则
         if self._cfg("ocr_enable", True):
+            self._bump("img")
+            t0 = time.perf_counter()
             try:
                 ocr_text, conf = await image_check.ocr_image(path)
+                self._bump("ocr_ms", (time.perf_counter() - t0) * 1000)
+                if ocr_text:
+                    self._bump("ocr_ok")
+                else:
+                    self._bump("ocr_fail")
             except Exception as e:
                 ocr_text, conf = "", 0.0
+                self._bump("ocr_fail")
                 logger.warning(f"[doxxguard] OCR 异常：{e}")
             if ocr_text:
                 verdict["text"] = ocr_text[:500]
@@ -255,6 +644,7 @@ class DoxxGuard(star.Star):
                         express=text_opts.get("express", False),
                     )
                     if ocr_hits:
+                        self._bump("img_hit")
                         verdict["source"].append("ocr")
                         verdict["category"] = ocr_hits[0].kind
                         verdict["detail"] = (
@@ -265,6 +655,9 @@ class DoxxGuard(star.Star):
                             # 标成 img:xxx，告警里能看出是图里识别出来的
                             h.kind = f"img:{h.kind}"
                         verdict["_hits"] = ocr_hits
+                else:
+                    # 识别出字但置信度太低，跳过了判断——统计里要看出来
+                    self._bump("ocr_lowconf")
 
         # 2) 视觉模型（可选，需配置 provider）
         vid = str(self._cfg("vision_provider_id", "") or "").strip()
@@ -310,13 +703,12 @@ class DoxxGuard(star.Star):
             "sender": sender,
             "sender_name": event.get_sender_name(),
             "message_id": getattr(event.message_obj, "message_id", ""),
-            "text": (event.get_message_str() or "")[:500],
+            # 正文与 OCR 原文里的号码一律打码：告警要过 QQ 私聊，
+            # 留证也可能被复制出去做反馈。命中项的 detail 早就打过码了。
+            "text": text_rules.redact((event.get_message_str() or "")[:500]),
             "hits": [h.as_dict() for h in hits],
-            # 图片判定里带着 Hit 对象，必须剔掉才能 JSON 序列化
-            "images": [
-                {k: v for k, v in im.items() if k != "_hits"}
-                for im in image_verdicts
-            ],
+            # 图片判定里带着 Hit 对象，必须剔除才能 JSON 序列化
+            "images": [self._redact_verdict(im) for im in image_verdicts],
             "mode": mode,
             "actions": [],
         }
@@ -353,6 +745,21 @@ class DoxxGuard(star.Star):
             except Exception:
                 pass
 
+    @staticmethod
+    def _redact_verdict(im: dict) -> dict:
+        """留证/告警前把 OCR 文本里的号码打码，并剔除不可序列化的 Hit 对象。
+
+        Args:
+            im: 图片判定字典。
+
+        Returns:
+            可以直接写 JSON 的副本。
+        """
+        out = {k: v for k, v in im.items() if k != "_hits"}
+        if isinstance(out.get("text"), str):
+            out["text"] = text_rules.redact(out["text"])
+        return out
+
     async def _alert(self, record: dict):
         umo = str(self._cfg("alert_umo", "") or "").strip()
         if not umo:
@@ -386,11 +793,13 @@ class DoxxGuard(star.Star):
             lines.append(f"图片：{len(record['images'])} 张")
             for im in record["images"]:
                 src = "、".join(im.get("source") or []) or "?"
-                lines.append(f"  [{src}] {im.get('category')}：{im.get('detail')}")
-                if im.get("ocr_conf"):
-                    lines.append(f"    OCR 置信度 {im['ocr_conf']}")
-                if im.get("text"):
-                    lines.append(f"    图中文字：{im['text'][:200]}")
+                # **不输出 OCR 原文**：图里的姓名、住址、QQ 号没法用规则可靠
+                # 打码，而告警要走 QQ 私聊。原文只留在本地 events.jsonl。
+                conf = im.get("ocr_conf")
+                conf_str = f"，OCR {conf}" if isinstance(conf, (int, float)) else ""
+                lines.append(
+                    f"  [{src}] {im.get('category')}：{im.get('detail')}{conf_str}"
+                )
         if record["actions"]:
             lines.append("动作：" + "、".join(record["actions"]))
         if record["message_id"]:

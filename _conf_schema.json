@@ -7,6 +7,30 @@
     ],
     "hint": "填群 openid；[\"0\"] 表示所有群；空列表表示不启用。"
   },
+  "require_bot_admin": {
+    "description": "仅在机器人是群管理员时工作",
+    "type": "bool",
+    "default": true,
+    "hint": "撤回和禁言都要求管理员。开启后，机器人不是管理员的群会被整体跳过（不检测也不告警），避免推一堆处置不了的警报。探测用 restrict_chat_setting 的 GET，非管理员返回 11310。"
+  },
+  "require_full_message": {
+    "description": "仅在群已开启全量消息时工作",
+    "type": "bool",
+    "default": true,
+    "hint": "没开「接收所有消息」时机器人只能看到 @ 它的消息，等于看不到群聊。判断依据是收到过一条不带 @bot 的群消息——这只有全量模式下才可能出现。"
+  },
+  "forward_expand": {
+    "description": "展开合并转发/并行消息",
+    "type": "bool",
+    "default": true,
+    "hint": "合并转发（message_type=102）的正文和图片 URL 藏在原始 payload 里，AstrBot 适配器不展开。开启后插件自己解析，否则整条转发完全漏检。"
+  },
+  "stats_enable": {
+    "description": "定期输出工作量统计",
+    "type": "bool",
+    "default": true,
+    "hint": "白天每 30 分钟、夜间每 2 小时往日志打一行：检查了多少条文本/图片、OCR 平均耗时、跳过原因。用来判断插件到底有没有在干活。"
+  },
   "action_mode": {
     "description": "处置模式",
     "type": "string",
@@ -77,6 +101,18 @@
     "type": "int",
     "default": 2,
     "hint": "默认 2，防止一次发一堆图导致 OCR 排队。"
+  },
+  "max_images_in_quote": {
+    "description": "引用/合并转发里最多审核几张图",
+    "type": "int",
+    "default": 3,
+    "hint": "合并转发一次可能打包十几张图，全跑 OCR 会阻塞事件循环十几秒。默认 3，超出部分不检查。"
+  },
+  "ocr_embedded_images": {
+    "description": "检查合并转发里内嵌的图片",
+    "type": "bool",
+    "default": true,
+    "hint": "QQ 对合并转发（message_type=102）不下发 attachments 数组，只把图片 URL 写进正文文本。开启后从文本里抠 URL、下载后 OCR。关闭则只查转发里的文字。"
   },
   "user_cooldown_seconds": {
     "description": "同一用户检查冷却（秒）",

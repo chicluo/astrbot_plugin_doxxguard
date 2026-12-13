@@ -202,6 +202,34 @@ def _benign(text_squashed: str) -> bool:
     return any(w in text_squashed for w in BENIGN_CONTEXT)
 
 
+def redact(text: str) -> str:
+    """把文本里的身份证号、手机号、长数字串打码。
+
+    留证（`events.jsonl`）和私聊告警都不该出现完整号码：告警会推到 QQ 私聊，
+    留证可能被用户复制出去做反馈。命中项的 `detail` 早就用 `_mask` 处理过，
+    但**消息正文和 OCR 原文之前是原样落盘的**——那才是号码真正泄露的地方。
+
+    只处理号码，姓名、地址这类纯文字没法可靠识别，不做猜测性打码。
+
+    Args:
+        text: 原文。
+
+    Returns:
+        打码后的文本，结构保持不变。
+    """
+    if not text:
+        return ""
+
+    def _id(m: re.Match) -> str:
+        s = m.group()
+        return _mask(s) if _id18_valid(s) else s
+
+    out = _ID18.sub(_id, text)
+    out = _PHONE.sub(lambda m: _mask(m.group()), out)
+    out = _BANK.sub(lambda m: _mask(m.group()), out)
+    return out
+
+
 def check_text(
     text: str,
     *,
@@ -251,8 +279,6 @@ def check_text(
             hits.append(Hit("express", _mask(m.group()), "medium"))
 
     # ---------- 词表 ----------
-    benign = _benign(squashed)
-
     has_social_db = next((w for w in SOCIAL_DB_TERMS if w in squashed), None)
     if has_social_db:
         hits.append(Hit("social_db", has_social_db))  # 无歧义，high
@@ -269,12 +295,14 @@ def check_text(
     if has_market:
         hits.append(Hit("black_market", has_market))  # 固定搭配，high
 
-    # 「开盒」单独出现：否定/疑问/举报语境下是正常讨论，只记 medium。
+    # 「开盒」两个字单独出现**永远不该告警**。
+    # 群里聊「某某被开盒了」「这就是开盒」「他网暴开盒别人」全是正常讨论，
+    # 甚至是在谴责；判 high 等于把讨论和谴责一起打成违规。
+    # 真要抓的是号码、住址、社工库广告——那些命中了自己会 high；「开盒」
+    # 和隐私名词共现时也会走下面的 noun+verb 路径。
+    # 这里只记一条 medium，默认不触发处置，也不会进监听/告警。
     if "开盒" in squashed and not has_social_db:
-        if benign:
-            hits.append(Hit("doxxing_word", "开盒（疑似正常讨论）", "medium"))
-        else:
-            hits.append(Hit("doxxing_word", "开盒"))
+        hits.append(Hit("doxxing_word", "开盒（仅记录）", "medium"))
 
     # 名词 + 黑产动作：需要语境，一律 medium
     has_noun = next((w for w in PRIVACY_NOUNS if w in squashed), None)

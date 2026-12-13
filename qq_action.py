@@ -25,12 +25,20 @@ import time
 import urllib.error
 import urllib.request
 
-import aiohttp
+try:  # AstrBot 运行环境一定有 aiohttp；纯测试环境可能没有
+    import aiohttp
+except ModuleNotFoundError:  # pragma: no cover - 只在无依赖环境走到
+    aiohttp = None
 
 from astrbot.api import logger
 
 TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 API_BASE = "https://api.sgroup.qq.com"
+
+# 连接层异常才值得重发。aiohttp 缺席时只剩标准库的那几种。
+_CONN_ERRORS: tuple = (asyncio.TimeoutError, OSError)
+if aiohttp is not None:
+    _CONN_ERRORS = _CONN_ERRORS + (aiohttp.ClientError,)
 
 # 各接口的错误码含义（用于把失败原因说人话）
 ERROR_HINTS = {
@@ -119,7 +127,7 @@ class QQGroupActions:
                 return 200, result
             except QQGroupActionError:
                 raise
-            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+            except _CONN_ERRORS as e:
                 # 连接层问题才值得重发
                 last_err = e
                 logger.warning(
@@ -184,6 +192,41 @@ class QQGroupActions:
                 )
         if isinstance(status, int) and status >= 400:
             raise QQGroupActionError(action, status, str(body)[:200])
+
+    # ------------------------------------------------------------ 探测
+    async def is_bot_admin(self, group_openid: str) -> bool | None:
+        """探测机器人是不是这个群的管理员。
+
+        QQ 没有「查机器人身份」的接口，但 `restrict_chat_setting` 的 GET
+        只有管理员能调：非管理员返回 `11310 机器人无群管理权限`。
+        （禁言/撤回同样要求管理员，所以这个探测和实际处置的前提是一致的。）
+
+        Args:
+            group_openid: 群 openid。
+
+        Returns:
+            True=管理员，False=确认不是，None=无法判断（接口不通/无权限/异常）。
+            调用方应当把 None 当作「不能用」，宁可不动手。
+        """
+        path = f"/v2/groups/{group_openid}/restrict_chat_setting"
+        try:
+            status, body = await self._request("GET", path)
+        except Exception as e:
+            logger.debug(f"[doxxguard] 管理员探测异常：{type(e).__name__}: {e}")
+            return None
+
+        if isinstance(body, dict):
+            code = body.get("code")
+            if str(code) == "11310":
+                return False
+            if code in (None, 0):
+                return True
+            # 11253（白名单）/ 11293 之类，判断不了
+            logger.debug(f"[doxxguard] 管理员探测返回 code={code} {body.get('message')}")
+            return None
+        if isinstance(status, int) and 200 <= status < 300:
+            return True
+        return None
 
     # ------------------------------------------------------------ 动作
     async def recall(self, group_openid: str, message_id: str) -> bool:

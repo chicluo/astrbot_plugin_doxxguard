@@ -62,9 +62,14 @@ class TestWeakSignals(unittest.TestCase):
         hits = T.check_text("帮我查户籍 我要他的身份证")
         self.assertTrue(T.is_violation(hits))
 
-    def test_doxxing_word(self):
-        hits = T.check_text("谁要开盒他")
-        self.assertTrue(T.is_violation(hits))
+    def test_doxxing_word_alone_not_violation(self):
+        # 「开盒」这两个字本身不是违规证据：讨论、谴责、科普、甚至口头恐吓
+        # 都不该告警。真正的证据是号码/证件/社工库广告，那些由别的规则命中。
+        for s in ("谁要开盒他", "某某被开盒了太惨了", "别开盒，违法", "这就是开盒"):
+            with self.subTest(s=s):
+                hits = T.check_text(s)
+                self.assertFalse(T.is_violation(hits))
+                self.assertTrue(any(h.kind == "doxxing_word" for h in hits))
 
     def test_black_market(self):
         hits = T.check_text("接单查人 收费开盒")

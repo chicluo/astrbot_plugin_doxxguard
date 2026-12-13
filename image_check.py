@@ -94,6 +94,87 @@ async def ocr_image(path: str) -> tuple[str, float]:
     return await asyncio.to_thread(ocr_image_sync, path)
 
 
+# ------------------------------------------------------------ 合并转发里的图
+
+_ATTACHMENT_URL_RE = re.compile(r"URL:\s*(\S+)")
+
+
+def extract_embedded_image_urls(text: str) -> list[str]:
+    """从合并转发的纯文本里抠出图片 URL。
+
+    QQ 对 `message_type=102` 的聊天记录**不下发 attachments 数组**，但会把每张
+    图的元信息写进 content 文本，形如：
+
+        === 消息 2 ===
+        [发送者] QQ用户
+        [附件1] 类型:图片 文件名:xxx.jpg 尺寸:864x1920 大小:118.5KB URL:https://...
+
+    不把 URL 抠出来，整条转发里的图就全瞎了——文字能命中，图片一张都查不到。
+    这里只认带 `[附件N]` 或 `URL:` 的行，URL 之后不允许空白，避免把后文吃进来。
+
+    Args:
+        text: 合并转发的 content 文本。
+
+    Returns:
+        去重后的 URL 列表，保持出现顺序。
+    """
+    if not text or "URL:" not in text:
+        return []
+    urls: list[str] = []
+    for line in text.splitlines():
+        # 只认附件行。普通聊天里写一句「URL: https://xxx」不该触发下载。
+        if "[附件" not in line:
+            continue
+        m = _ATTACHMENT_URL_RE.search(line)
+        if not m:
+            continue
+        url = m.group(1).strip().rstrip("，。；、）)")
+        if url.startswith(("http://", "https://")) and url not in urls:
+            urls.append(url)
+    return urls
+
+
+def download_to_temp(url: str, max_bytes: int = 20 * 1024 * 1024) -> str:
+    """把远程图片下到临时文件，返回路径。调用方负责删除。
+
+    QQ 的 `multimedia.nt.qq.com.cn` 下载链接带 rkey，时效有限，所以是「用到
+    才下、下完即删」，不做长期缓存。
+
+    Args:
+        url: 图片地址。
+        max_bytes: 体积上限，超过就放弃。
+
+    Returns:
+        临时文件路径。
+
+    Raises:
+        Exception: 网络失败或超限时抛出，由调用方记日志跳过。
+    """
+    import os
+    import tempfile
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    fd, path = tempfile.mkstemp(prefix="doxxguard_", suffix=".img")
+    os.close(fd)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"图片超过 {max_bytes // 1024 // 1024}MB")
+        if not data:
+            raise ValueError("空响应")
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+
 # ---------------------------------------------------------------- 视觉模型
 
 SYSTEM_PROMPT = """你是群聊内容安全审核员，只判断一件事：这张图片是否与**非法获取或买卖

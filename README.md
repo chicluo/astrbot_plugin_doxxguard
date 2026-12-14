@@ -52,39 +52,37 @@
 ## 安装
 
 ```bash
-# 1. 装依赖（OCR 必需）
+# 1. 把本目录放到 AstrBot 的 data/plugins/astrbot_plugin_doxxguard
+# 2. 重启 AstrBot（或面板里重载插件）
+# 3. 可选：需要识别图片里的文字时，再装 OCR
 uv pip install rapidocr-onnxruntime
-# 或 pip install rapidocr-onnxruntime
-
-# 2. 把本目录放到 AstrBot 的 data/plugins/astrbot_plugin_doxxguard
-# 3. 重启 AstrBot
 ```
+
+**不装 OCR 也能用。** 文本检测（身份证号、手机号、社工库黑话）不需要任何第三方包。
+缺 OCR 时图片通道自动跳过，日志里有一条 `本地 OCR 不可用` 的 warning，不影响插件加载。
 
 首次 OCR 会初始化引擎（约 5 秒），之后复用。
 
-### 依赖说明
+### 可选依赖：本地 OCR
 
-`requirements.txt` 只声明必需依赖：
+`requirements.txt` **刻意留空**——插件本体零第三方依赖，`aiohttp` 由 AstrBot 自带。
 
-```
-rapidocr-onnxruntime>=1.4.0
-```
+为什么把 OCR 放在额外步骤里：`rapidocr-onnxruntime` 会连带安装
+opencv、onnxruntime，总体积上百 MB、装一次要几分钟。写进 `requirements.txt`
+会让「安装插件」这一步变慢甚至超时，而不用图片检测的人根本不需要它。
 
-它会自动带上这几项：
-
-| 包 | 用途 | 大小 |
+| 包 | 用途 | 体积 |
 |---|---|---|
-| `rapidocr-onnxruntime` | OCR 引擎 + 模型 | ~14 MB |
-| `onnxruntime` | 推理运行时（AstrBot 通常已装） | - |
+| `rapidocr-onnxruntime` | OCR 引擎 + 识别模型 | ~14 MB |
+| `onnxruntime` | 推理运行时（AstrBot 常见环境已装） | ~200 MB |
 | `opencv-python` | 图像处理 | ~46 MB |
 | `pyclipper` / `shapely` | 文本框后处理 | ~2 MB |
 
 > **升级注意**：AstrBot 用 `uv tool install --force` 升级时会重建整个 Python 环境，
-> 不在 astrbot 自身依赖树里的包会全部丢失。升级后请重新执行
-> `uv pip install rapidocr-onnxruntime`，否则插件会降级为「只有文字检测，图片不工作」
-> （日志里有 `本地 OCR 不可用` 的 warning，但不影响插件加载）。
+> 不在 astrbot 自身依赖树里的包会全部丢失。升级后重新执行
+> `uv pip install rapidocr-onnxruntime`，否则退化成「只有文字检测，图片不工作」。
 
-视觉模型是可选的，不装任何包——复用 AstrBot 已有的 provider。
+视觉模型不装任何包——复用 AstrBot 已有的 provider。
 在配置里填 `vision_provider_id` 即可，留空则只用 OCR。
 
 ## 配置

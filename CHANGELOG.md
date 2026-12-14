@@ -2,6 +2,28 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，版本号为 semver 格式（兼容 PEP 440）。
 
+## [0.1.0-beta.8] - 2026-12-14
+
+把 OCR 改成可选依赖，消除安装阶段的超时风险。
+
+### 变更
+
+- **`requirements.txt` 清空**：插件本体零第三方依赖。
+  原声明 `rapidocr-onnxruntime>=1.4.0`，它会连带安装 `onnxruntime`
+  （~200 MB）和 `opencv-python`（~46 MB），装一次要几分钟；
+  插件市场做安装探测时直接 `runtime_execution_timed_out`，
+  每次发版都会掉进人工审核队列。
+- **图片 OCR 改为可选增强**：不装 `rapidocr-onnxruntime` 时，文本检测照常工作，
+  图片通道静默跳过（日志一条 warning），不影响插件加载；装了才有图片识别。
+  README 写了安装方式。
+- `qq_action.py` 的 `aiohttp` 改成惰性导入，纯测试环境缺这个包时也能导入模块。
+
+### 不受影响
+
+- 文本规则（身份证号、手机号、社工库黑话）
+- 撤回 / 禁言 / 私聊告警 / 留证
+- 视觉模型通道（复用 AstrBot 现有 provider，本来不需要额外包）
+
 ## [0.1.0-beta.7] - 2026-12-14
 
 修复「@ 群友」被误判为黑产引流的线上误杀。

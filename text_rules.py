@@ -26,9 +26,18 @@ _INVISIBLE = dict.fromkeys(
     map(ord, "\u200b\u200c\u200d\u200e\u200f\u2060\ufeff\u00ad"), None
 )
 
+# AstrBot 把 @ 渲染成 `<@openid>`（或旧格式 `[At:openid]`）。openid 是 32 位
+# 十六进制字母数字，会带来两种误判：
+#   1. `@[A-Za-z0-9_]{4,}` 直接命中「引流号」规则 —— 只要 @ 任何人、后面
+#      24 字内有「查询」，就判成黑产引流广告（真实误杀过正常群友）。
+#   2. openid 里可能凑出 11 位手机号片段，被号码规则抓到。
+# 所以这里把 @ 标记整体剥掉。用户手打的纯文本 `@某人` 不受影响——它本来就
+# 是内容的一部分，而渲染出来的 at 只是平台标记。
+_AT_MARKUP = re.compile(r"<@!?[^>\s]*>|\[At:[^\]]*\]")
+
 
 def normalize(text: str) -> str:
-    """规范化：NFKC（全角转半角）、去零宽、压缩空白但**保留换行**。
+    """规范化：NFKC（全角转半角）、去零宽、剥 @ 标记、压缩空白但**保留换行**。
 
     保留换行是为了让号码匹配不会跨行拼接。
     """
@@ -36,6 +45,7 @@ def normalize(text: str) -> str:
         return ""
     t = unicodedata.normalize("NFKC", text)
     t = t.translate(_INVISIBLE)
+    t = _AT_MARKUP.sub(" ", t)
     # 行内连续空白压成一个空格，但换行保留
     t = re.sub(r"[^\S\n]+", " ", t)
     return t.strip()

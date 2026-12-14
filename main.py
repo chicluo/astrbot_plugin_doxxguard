@@ -274,7 +274,11 @@ class DoxxGuard(star.Star):
         return cap["admin"], cap["full"]
 
     # ------------------------------------------------------------ 主流程
-    @filter.event_message_type(filter.EventMessageType.ALL, priority=60)
+    # priority 必须**高于** platform_guard(100)：后者在 allow 模式下会把
+    # 非白名单消息直接 stop_event()，普通群聊也在其中。doxxguard 要是排在
+    # 它后面，在配了路由的实例上就一条消息都收不到（实际只在 066 上工作过）。
+    # 提到 110 后先检测；没命中就正常放行，让守卫继续做它的路由判断。
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=110)
     async def guard(self, event: AstrMessageEvent):
         # 只把「取字段」这类可预期操作放在 try 里；检查和处置各自的
         # 异常在内部处理，避免一个 bug 被外层静默吞掉。

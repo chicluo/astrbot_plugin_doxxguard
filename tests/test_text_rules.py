@@ -86,6 +86,43 @@ class TestWeakSignals(unittest.TestCase):
                 self.assertFalse(T.is_violation(T.check_text(s)))
 
 
+class TestAtMarkup(unittest.TestCase):
+    """@ 标记不能被当成「引流号」。
+
+    AstrBot 把 @ 渲染成 `<@openid>`，openid 是 32 位十六进制字母数字，正好
+    符合 `@[A-Za-z0-9_]{4,}`，再往后 24 字内出现「查询」就命中
+    `social_db_pattern/引流号+查询`。线上真实误杀过：群友 @ 人问
+    「有没有那种一键查询…」，直接被撤回并禁言 3600 秒。
+    """
+
+    # 虚构的 openid：形状与真实值一致（32 位十六进制），但不对应任何账号
+    OID = "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4"
+
+    def test_at_user_then_normal_question(self):
+        for s in (
+            f"<@{self.OID}> 有没有那种一键查询没fc的所有官铺",
+            f"<@{self.OID}> 帮我查询一下成绩",
+            f"<@{self.OID}> 查人在吗",
+            f"[At:{self.OID}] 怎么查询自己的战力",
+            "<@all> 有没有查询教程",
+        ):
+            with self.subTest(s=s):
+                self.assertFalse(T.is_violation(T.check_text(s)))
+
+    def test_plain_text_at_still_catches_ads(self):
+        # 手打的 `@账号` 是内容本身，黑产引流照样要抓
+        self.assertTrue(T.is_violation(T.check_text("@hqcia 人工查询户口")))
+
+    def test_openid_does_not_form_phone(self):
+        # openid 里的数字片段不该被拼成手机号
+        hits = T.check_text(f"<@{self.OID}> 你好")
+        self.assertFalse(any(h.kind == "phone" for h in hits))
+
+    def test_normalize_strips_markup(self):
+        self.assertNotIn(self.OID, T.normalize(f"<@{self.OID}> 你好"))
+        self.assertNotIn("At:", T.normalize(f"[At:{self.OID}] 你好"))
+
+
 class TestMask(unittest.TestCase):
     def test_mask_hides_middle(self):
         raw = "110105194912310021"

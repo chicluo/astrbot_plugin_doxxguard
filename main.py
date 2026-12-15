@@ -140,9 +140,11 @@ class DoxxGuard(star.Star):
         fwd_i = int(s.get("fwd_img", 0))
         logger.info(
             "[doxxguard] 本轮统计："
-            f"文本 {text_n} 条（命中 {int(s.get('text_hit', 0))}） | "
+            f"文本 {text_n} 条（违规 {int(s.get('text_hit', 0))}，"
+            f"仅记录 {int(s.get('text_soft', 0))}） | "
             f"图片 {img_n} 张（OCR 成功 {ocr_ok}，失败 {int(s.get('ocr_fail', 0))}，"
-            f"低置信 {int(s.get('ocr_lowconf', 0))}，命中 {int(s.get('img_hit', 0))}）| "
+            f"低置信 {int(s.get('ocr_lowconf', 0))}，"
+            f"违规 {int(s.get('img_hit', 0))}，仅记录 {int(s.get('img_soft', 0))}）| "
             f"OCR 平均 {avg:.0f} ms 总计 {ocr_ms / 1000:.1f} s | "
             f"合并转发 {fwd_t} 条/{fwd_i} 图 | "
             f"冷却跳过 {int(s.get('cool', 0))} | 处置 {int(s.get('acted', 0))}"
@@ -377,7 +379,12 @@ class DoxxGuard(star.Star):
             )
             hits.extend(text_hits)
             if text_hits:
-                self._bump("text_hit")
+                # 「规则有反应」和「真的违规」是两回事：medium 只是记录，不处置。
+                # 之前一律记成 text_hit，日志里看着像抓到了开盒，实际啥也没做。
+                if any(h.severity == "high" for h in text_hits):
+                    self._bump("text_hit")
+                else:
+                    self._bump("text_soft")
         except Exception:
             logger.exception("[doxxguard] 文本规则异常")
 
@@ -402,9 +409,12 @@ class DoxxGuard(star.Star):
                 image_verdicts.append(verdict)
                 hits.extend(verdict.get("_hits", []))
 
-            # 转发里的图片：普通图片用掉额度后，剩下的给转发图
-            remain = limit - min(len(images), limit)
-            for url in fwd_images[: max(0, remain)]:
+            # 转发/合并转发里的图**单独限额**，不占普通图片的额度。
+            # 之前写的是「用掉普通图额度后剩下的给转发图」，等于默认配置下
+            # 只查 2 张——日志里出现「合并转发 1 条/10 图」，实际 OCR 只跑了 2 张，
+            # 另外 8 张全漏了。
+            qlimit = int(self._cfg("max_images_in_quote", 3) or 3)
+            for url in fwd_images[:qlimit]:
                 try:
                     verdict = await self._check_image_url(url, opts)
                 except Exception:
@@ -648,7 +658,10 @@ class DoxxGuard(star.Star):
                         express=text_opts.get("express", False),
                     )
                     if ocr_hits:
-                        self._bump("img_hit")
+                        if any(h.severity == "high" for h in ocr_hits):
+                            self._bump("img_hit")
+                        else:
+                            self._bump("img_soft")
                         verdict["source"].append("ocr")
                         verdict["category"] = ocr_hits[0].kind
                         verdict["detail"] = (

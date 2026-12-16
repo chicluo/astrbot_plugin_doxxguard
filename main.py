@@ -26,7 +26,7 @@ from pathlib import Path
 
 from astrbot.api import AstrBotConfig, logger, star
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.message_components import Image, Plain
+from astrbot.api.message_components import At, Image, Plain
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
@@ -205,26 +205,30 @@ class DoxxGuard(star.Star):
     def _is_at_bot(event: AstrMessageEvent) -> bool:
         """这条群消息是不是 @ 了本机器人。
 
-        QQ 的 `mentions` 里带 `is_you=True` 的那条就是 @ 本 bot。
-        拿不到 mentions 时按「是 @ 消息」处理——宁可少判一个群能用，
-        也不要把 @ 消息误当成「全量已开」的证据。
+        **不能读 `raw.mentions`。** botpy 的 `GroupMessage._User` 只解出
+        `member_openid` 一个字段，平台下发的 `is_you` / `id` / `username`
+        全被丢掉，所以 `getattr(m, "is_you", False)` 永远是 False——
+        之前按这个判，结果**任何群只要有一条消息就被认定「全量已开」**。
+
+        改用消息链里的 `At` 组件：AstrBot 的适配器只有在
+        `GROUP_AT_MESSAGE_CREATE`（`force_group_mention=True`）时才会补一个
+        `At(qq=self_id)`；全量事件（`GROUP_MESSAGE_CREATE`）不补。
+        这是当前唯一可靠的区分依据。
 
         Args:
             event: 群消息事件。
 
         Returns:
-            是否 @ 了本机器人。
+            是否 @ 了本机器人。拿不到判断依据时按 True 处理（保守：
+            宁可当作「@ 消息」而不去认定全量已开）。
         """
-        raw = getattr(event.message_obj, "raw_message", None)
-        mentions = getattr(raw, "mentions", None)
-        if not isinstance(mentions, list):
-            return True
-        for m in mentions:
-            try:
-                if getattr(m, "is_you", False):
+        try:
+            self_id = str(getattr(event.message_obj, "self_id", "") or "")
+            for comp in event.get_messages():
+                if isinstance(comp, At) and str(getattr(comp, "qq", "")) == self_id:
                     return True
-            except Exception:
-                continue
+        except Exception:
+            return True
         return False
 
     async def _group_capability(

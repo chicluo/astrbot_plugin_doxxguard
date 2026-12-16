@@ -111,8 +111,14 @@ def install() -> None:
         def __init__(self, text: str = "", **kwargs):
             self.text = text
 
+    class At:
+        def __init__(self, qq: str = "", name: str = "", **kwargs):
+            self.qq = qq
+            self.name = name
+
     comps.Image = Image
     comps.Plain = Plain
+    comps.At = At
     api.message_components = comps
 
     # ---- astrbot.core.* ----

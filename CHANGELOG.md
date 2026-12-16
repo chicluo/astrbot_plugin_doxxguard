@@ -2,6 +2,33 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，版本号为 semver 格式（兼容 PEP 440）。
 
+## [0.1.0-beta.10] - 2026-12-17
+
+修复「全量消息」判定恒为真，导致前置能力校验形同虚设。
+
+### 修复
+
+- **`require_full_message` 从未生效**：原实现读 `raw.mentions` 里的
+  `is_you` 字段判断「这条消息是不是 @ 了机器人」。但 botpy 的
+  `GroupMessage._User` 只解出 `member_openid` 一个字段，平台下发的
+  `is_you` / `id` / `username` 全被丢弃，`getattr(m, "is_you", False)`
+  **永远是 False**。
+
+  结果是：任何群只要收到过一条消息，就被判定「已开启全量消息」，
+  7 个群全部通过校验，与实际只开了一个群完全对不上。
+
+  改用消息链里的 `At` 组件：AstrBot 的适配器只在
+  `GROUP_AT_MESSAGE_CREATE`（`force_group_mention=True`）时补
+  `At(qq=self_id)`，全量事件不补，这是当前唯一可靠的区分依据。
+
+- 附带影响：`docstring` 里那句「宁可少判一个群能用」现在才真正成立。
+
+### 测试
+
+- `tests/_astrbot_stub.py` 补 `At` 组件，让纯 Python 环境也能导入 `main.py`。
+- 新增 `TestAtMarkup` 已在 beta.7 加入；本次验证覆盖 `At(qq=self_id)`
+  / 无 At / @ 别人 / 真实 self_id 四种形状。
+
 ## [0.1.0-beta.9] - 2026-12-15
 
 修复合并转发图片额度失效，并把统计里的「命中」拆成两栏。

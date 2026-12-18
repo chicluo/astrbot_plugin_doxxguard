@@ -90,6 +90,12 @@
     "default": 0.5,
     "hint": "平均置信度低于此值就不做判断，避免把糊图识别出的乱码当真。"
   },
+  "ocr_min_pixels": {
+    "description": "小于多少像素的图跳过 OCR",
+    "type": "int",
+    "default": 40000,
+    "hint": "约 200x200。实测空识别几乎全来自这类小图（表情包缩略图、图标），跑一次要几百毫秒却什么也识别不出。填 0 表示不跳过滤全部。"
+  },
   "vision_provider_id": {
     "description": "视觉模型 provider ID（可选）",
     "type": "string",
@@ -114,11 +120,23 @@
     "default": true,
     "hint": "QQ 对合并转发（message_type=102）不下发 attachments 数组，只把图片 URL 写进正文文本。开启后从文本里抠 URL、下载后 OCR。关闭则只查转发里的文字。"
   },
-  "user_cooldown_seconds": {
-    "description": "同一用户检查冷却（秒）",
+  "image_dedup_seconds": {
+    "description": "重复图片去重窗口（秒）",
     "type": "int",
-    "default": 60,
-    "hint": "冷却期内同一人的后续消息不再检查，避免刷屏时频繁调模型。"
+    "default": 1800,
+    "hint": "同一张图（按文件内容哈希判断）在这个时间窗口内只检查一次，防止连发/转发回环重复跑 OCR。不同图片互不影响。填 0 表示不去重。"
+  },
+  "remember_bad_images": {
+    "description": "记住违规图片，再次出现直接处置",
+    "type": "bool",
+    "default": true,
+    "hint": "命中后把图片的内容哈希存进 bad_images.json；同一张图再出现时**跳过检测直接撤回+禁言**，避免「发一次被处理、换个号再发同一张」绕过。只存哈希，不存图片。"
+  },
+  "user_cooldown_seconds": {
+    "description": "（已废弃）同一用户检查冷却",
+    "type": "int",
+    "default": 0,
+    "hint": "已废弃，不再生效。原实现按用户 60 秒冷却，导致连发两张图只查第一张；现改为按图片内容去重（见 image_dedup_seconds）。"
   },
   "act_recall": {
     "description": "act 模式下撤回消息",

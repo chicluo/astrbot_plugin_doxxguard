@@ -3,7 +3,7 @@
 
 流程
 ----
-群消息 → 全量收下 → 前置过滤（群白名单/管理员/机器人自身/冷却）
+群消息 → 全量收下 → 前置过滤（群白名单/管理员/机器人自身/重复图）
       → 文本规则（正则+词表）
       → 图片：交给视觉模型
       → 命中：按配置处置（撤回/禁言/踢人）+ 私聊告警 + 留证
@@ -71,8 +71,6 @@ class DoxxGuard(star.Star):
     def __init__(self, context: star.Context, config: AstrBotConfig) -> None:
         super().__init__(context, config)
         self.config = config
-        # (platform_id, member_openid) -> 上次检查的时间戳
-        self._cooldown: dict[tuple[str, str], float] = {}
         self._actions: dict[str, qq_action.QQGroupActions] = {}
         # 工作量统计：notify 模式只记命中，看不到「到底检查了多少」，
         # 无法判断 OCR 是否在跑、成本多大。这里累计计数器，定期打日志。
@@ -81,6 +79,17 @@ class DoxxGuard(star.Star):
         # (platform_id, group_id) -> {"admin": True/False/None, "full": bool, "ts": float}
         # admin 要发 HTTP 探测，按 TTL 缓存；full 一旦为真就一直为真。
         self._caps: dict[tuple[str, str], dict] = {}
+        # 图片内容哈希 -> {"ts", "sig"}。检测过但没命中的图在窗口内跳过，
+        # 防止连发/转发回环重复跑 OCR。sig 同样是 text_rules 指纹：
+        # 规则一改，旧的「放行」判断立即作废，图片会重新检测。
+        # （黑名单同理，见 _bad_images。）
+        self._seen_images: dict[str, dict] = {}
+        # 已确认违规的图片哈希 -> {ts, kind, sig}。再次出现直接按违规处理，
+        # 不再跑 OCR —— 否则「发一次被禁言，换个号再发同一张图」就放行了。
+        # sig 是当时 text_rules 的指纹：规则一改，旧记录自动失效，避免
+        # 「误判入库 -> 修了规则 -> 黑名单还在处置」这种修不掉的情况。
+        self._bad_images: dict[str, dict] = {}
+        self._bad_loaded = False
 
     # ------------------------------------------------------------ 统计
     def _bump(self, key: str, value: float = 1) -> None:
@@ -129,7 +138,7 @@ class DoxxGuard(star.Star):
     def _dump_stats(self) -> None:
         s = self._stats
         if not s:
-            logger.info("[doxxguard] 本轮统计：无检查（冷却期内或群不活跃）")
+            logger.info("[doxxguard] 本轮统计：无检查（群不活跃或全是重复图）")
             return
         text_n = int(s.get("text", 0))
         img_n = int(s.get("img", 0))
@@ -143,13 +152,99 @@ class DoxxGuard(star.Star):
             f"文本 {text_n} 条（违规 {int(s.get('text_hit', 0))}，"
             f"仅记录 {int(s.get('text_soft', 0))}） | "
             f"图片 {img_n} 张（OCR 成功 {ocr_ok}，失败 {int(s.get('ocr_fail', 0))}，"
+            f"过小跳过 {int(s.get('ocr_tiny', 0))}，"
             f"低置信 {int(s.get('ocr_lowconf', 0))}，"
-            f"违规 {int(s.get('img_hit', 0))}，仅记录 {int(s.get('img_soft', 0))}）| "
+            f"违规 {int(s.get('img_hit', 0))}，仅记录 {int(s.get('img_soft', 0))}，"
+            f"已知违规 {int(s.get('img_known', 0))}）| "
             f"OCR 平均 {avg:.0f} ms 总计 {ocr_ms / 1000:.1f} s | "
             f"合并转发 {fwd_t} 条/{fwd_i} 图 | "
-            f"冷却跳过 {int(s.get('cool', 0))} | 处置 {int(s.get('acted', 0))}"
+            f"重复跳过 {int(s.get('img_dup', 0))} | 处置 {int(s.get('acted', 0))}"
         )
         self._stats = {}
+
+    # ---------------------------------------------------------- 违规图库
+    def _bad_path(self) -> Path:
+        return _data_dir() / "bad_images.json"
+
+    @staticmethod
+    def _rules_sig() -> str:
+        """text_rules.py 内容的指纹。
+
+        黑名单里的每条记录都记下当时的指纹。规则一改指纹就变，旧记录随即
+        失效、图片重新检测——这是「误判入库后修规则却仍然被处置」的解药。
+
+        Returns:
+            10 位十六进制串；读不到文件时返回空串（此时所有带 sig 的记录
+            都会被当成失效，宁可多查一遍也不要错误处置）。
+        """
+        import hashlib
+
+        try:
+            return hashlib.md5(Path(text_rules.__file__).read_bytes()).hexdigest()[:10]
+        except Exception:
+            return ""
+
+    def _load_bad(self) -> None:
+        """懒加载违规图哈希库（只在第一次看图时读盘）。"""
+        if self._bad_loaded:
+            return
+        self._bad_loaded = True
+        data = _load_json(self._bad_path(), {})
+        if not isinstance(data, dict):
+            return
+        for k, v in data.items():
+            if isinstance(v, dict):
+                rec = {
+                    "ts": float(v.get("ts") or 0),
+                    "kind": str(v.get("kind") or ""),
+                    "sig": str(v.get("sig") or ""),
+                }
+            else:
+                # 旧格式（纯时间戳）没有 sig，按失效处理
+                try:
+                    rec = {"ts": float(v), "kind": "", "sig": ""}
+                except (TypeError, ValueError):
+                    continue
+            self._bad_images[str(k)] = rec
+        if self._bad_images:
+            cur = self._rules_sig()
+            stale = sum(1 for r in self._bad_images.values() if r.get("sig") != cur)
+            logger.info(
+                f"[doxxguard] 已加载违规图哈希 {len(self._bad_images)} 条"
+                + (f"（其中 {stale} 条因规则变更已失效，将重新检测）" if stale else "")
+            )
+
+    def _save_bad(self) -> None:
+        """原子写违规图哈希库。命中很少，不必攒批。"""
+        try:
+            path = self._bad_path()
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(self._bad_images, ensure_ascii=False, indent=0),
+                encoding="utf-8",
+            )
+            tmp.replace(path)
+        except Exception:
+            logger.exception("[doxxguard] 写违规图哈希库失败")
+
+    def _is_known_bad(self, digest: str) -> dict | None:
+        """这张图是否在有效的违规图库里。
+
+        Args:
+            digest: 图片内容哈希。
+
+        Returns:
+            有效的记录字典；不在库中或记录已失效时返回 None。
+        """
+        if not bool(self._cfg("remember_bad_images", True)):
+            return None
+        rec = self._bad_images.get(digest)
+        if not rec:
+            return None
+        # 规则改过就当没这条，重新检测一遍
+        if rec.get("sig") != self._rules_sig():
+            return None
+        return rec
 
     # ------------------------------------------------------------ 配置
     def _cfg(self, key, default=None):
@@ -339,18 +434,10 @@ class DoxxGuard(star.Star):
             logger.debug(f"[doxxguard] 跳过：发送者豁免 {sender[:12]}…")
             return
 
-        # 冷却**只拦图片检查**，不拦文本。
-        # 文本规则是纯正则，单条毫秒级；连文本一起跳过的话，开盒的人连发
-        # 十条只有第一条被查，后面全是盲区——漏判比误判更隐蔽。
-        ck = (pid, sender)
-        cooldown = int(self._cfg("user_cooldown_seconds", 60) or 60)
-        now = time.time()
-        skip_images = now - self._cooldown.get(ck, 0) < cooldown
-        if skip_images:
-            self._bump("cool")
-        else:
-            self._cooldown[ck] = now
-            self._prune_cooldown(now, cooldown)
+        # 冷却已取消。图片改由「文件内容哈希」去重（见 _analyze_image 第 0 步），
+        # 文本规则是纯正则、每条毫秒级，没有节流必要。
+        # 原来按用户 60 秒冷却，实测导致**连发两张图只查第一张**——两条消息
+        # 间隔 2ms，第二张直接进不了检测，纯图消息连一行日志都不留。
 
         hits = []
         opts = self._cfg("text_rules", {}) or {}
@@ -394,7 +481,7 @@ class DoxxGuard(star.Star):
 
         # --- 图片 ---
         image_verdicts = []
-        if self._cfg("image_enable", True) and not skip_images:
+        if self._cfg("image_enable", True):
             try:
                 images = [
                     c for c in event.get_messages() if isinstance(c, Image)
@@ -440,14 +527,6 @@ class DoxxGuard(star.Star):
             self._bump("acted")
         except Exception:
             logger.exception("[doxxguard] 处置流程异常")
-
-    def _prune_cooldown(self, now: float, cooldown: int) -> None:
-        """字典只增不减会长期膨胀，超过阈值时清掉过期项。"""
-        if len(self._cooldown) < 500:
-            return
-        ttl = max(cooldown * 4, 600)
-        for k in [k for k, t in self._cooldown.items() if now - t > ttl]:
-            self._cooldown.pop(k, None)
 
     # ------------------------------------------------ 合并转发 / 引用展开
     # QQ 官方协议里 message_type 有这几种：
@@ -595,14 +674,15 @@ class DoxxGuard(star.Star):
 
         返回带 `_hits` 的字典；无有效结果时返回 None。
         """
+        # 先取 URL 再转换：`Image.fromURL()` 把地址存在 `file` 里、`url` 是空的，
+        # 而 `convert_to_file_path()` 之后 `url` 会被改成本地路径。留证要留原始地址。
+        raw_url = getattr(comp, "url", "") or getattr(comp, "file", "") or ""
         try:
             path = await comp.convert_to_file_path()
         except Exception as e:
             logger.debug(f"[doxxguard] 图片取本地路径失败：{e}")
             return None
-        return await self._analyze_image(
-            path, getattr(comp, "url", "") or "", text_opts
-        )
+        return await self._analyze_image(path, raw_url, text_opts)
 
     async def _check_image_url(self, url: str, text_opts) -> dict | None:
         """按 URL 检查图片（用于合并转发里的附件）。
@@ -634,7 +714,77 @@ class DoxxGuard(star.Star):
             "_hits": [],
         }
 
-        # 1) 本地 OCR：把图里的字抠出来，走文本规则
+        # 0) 去重：同一张图重复出现（连发、转发回环、多群刷屏）不必重复 OCR。
+        #    用**文件内容哈希**而不是 URL —— QQ 的图片 URL 里 rkey 每次都变，
+        #    fileid 也不保证下发，URL 靠不住；内容相同才是真的相同。
+        digest = image_check.file_digest(path)
+        if digest:
+            now = time.time()
+
+            # 必须在**读**之前加载。之前只在「命中入库」时懒加载，导致重启后
+            # 黑名单是空的，同一张图还会照常跑一遍 OCR——「换号再发」绕不过去
+            # 是小事，重复告警和重复算力才是真问题。
+            self._load_bad()
+
+            # 已知违规图：直接按违规处理，**不再检测**。
+            # 否则「发一次被撤回+禁言，换个号再发同一张图」就绕过去了。
+            # _is_known_bad 会核对规则指纹，规则改动后自动失效重检。
+            rec = self._is_known_bad(digest)
+            if rec is not None:
+                self._bump("img_known")
+                return {
+                    "source": ["known"],
+                    "category": "known_bad",
+                    "detail": (
+                        "已知违规图片（内容哈希命中，跳过检测）"
+                        + (f"，原命中 {rec['kind']}" if rec.get("kind") else "")
+                    ),
+                    "text": "",
+                    "url": url,
+                    "digest": digest,
+                    "_hits": [
+                        text_rules.Hit(
+                            "img:known_bad", "已知违规图片，直接处置", "high"
+                        )
+                    ],
+                }
+
+            ttl = int(self._cfg("image_dedup_seconds", 1800) or 0)
+            cur_sig = self._rules_sig()
+            prev = self._seen_images.get(digest)
+            # 只有「同一条规则下检查过」才算数：规则改了就当没检查过。
+            # 否则漏判被放行的图，修完规则还是会被白名单跳过。
+            if (
+                ttl > 0
+                and prev
+                and prev.get("sig") == cur_sig
+                and now - prev.get("ts", 0) < ttl
+            ):
+                self._bump("img_dup")
+                return None
+            self._seen_images[digest] = {"ts": now, "sig": cur_sig}
+            if len(self._seen_images) > 2000:
+                cutoff = now - max(ttl, 600)
+                for k in [
+                    k
+                    for k, v in self._seen_images.items()
+                    if v.get("ts", 0) < cutoff or v.get("sig") != cur_sig
+                ]:
+                    self._seen_images.pop(k, None)
+
+        # 1) 尺寸过滤：太小的图直接跳过 OCR。
+        #    抽样 40 张的结果：空识别的 12 张全部 <200k px（表情包缩略图、
+        #    图标），每张白花 141~660 ms；能出字的 28 张尺寸中位 1098k px。
+        #    所以小图跑 OCR 是纯亏，跳过并单独计数，别混进「OCR 失败」。
+        if self._cfg("ocr_enable", True):
+            min_px = int(self._cfg("ocr_min_pixels", 40000) or 0)
+            if min_px > 0:
+                px = image_check.image_pixels(path)
+                if 0 < px < min_px:
+                    self._bump("ocr_tiny")
+                    return None
+
+        # 2) 本地 OCR：把图里的字抠出来，走文本规则
         if self._cfg("ocr_enable", True):
             self._bump("img")
             t0 = time.perf_counter()
@@ -702,6 +852,27 @@ class DoxxGuard(star.Star):
                             f"img:vision:{v.category}", v.detail, "high"
                         )
                     )
+
+        # 命中就记进违规图库：这张图以后再出现直接处置，不必重跑 OCR。
+        # 存的是内容哈希 + 规则指纹，不含图片本身，不涉及隐私。
+        if verdict["_hits"] and digest and bool(
+            self._cfg("remember_bad_images", True)
+        ):
+            self._load_bad()
+            sig = self._rules_sig()
+            rec = self._bad_images.get(digest)
+            # 新图、或旧记录已因规则变更失效 —— 都按当前规则重记一条
+            if rec is None or rec.get("sig") != sig:
+                self._bad_images[digest] = {
+                    "ts": time.time(),
+                    "kind": verdict["_hits"][0].kind,
+                    "sig": sig,
+                }
+                self._save_bad()
+                logger.info(
+                    f"[doxxguard] 违规图入库，当前 {len(self._bad_images)} 张"
+                    f"（规则指纹 {sig}）"
+                )
 
         if not verdict["source"]:
             # 没有命中，但如果 OCR 出了文字，也记一笔方便调试
@@ -863,3 +1034,78 @@ class DoxxGuard(star.Star):
             f"图片审核：{self._cfg('image_enable', True)}\n"
             f"告警目标：{self._cfg('alert_umo', '') or '(由 alert_openids 解析)'}"
         )
+
+    @filter.command("doxxbad")
+    async def cmd_bad(self, event: AstrMessageEvent):
+        """/doxxbad [del <哈希前缀> | clear] —— 管理违规图库（仅主人、仅私聊）。
+
+        黑名单命中的图片会被直接处置、不再检测，所以误判入库后必须能清。
+        规则改动后旧记录会自动失效（见 `_rules_sig`），但规则没变却判错的
+        情况只能手动删，这就是这个指令存在的理由。
+        """
+        if event.get_message_type() != MessageType.FRIEND_MESSAGE:
+            return
+        if str(event.get_sender_id() or "") not in self._owner_ids():
+            return
+
+        self._load_bad()
+        cur = self._rules_sig()
+        args = (event.get_message_str() or "").split()[1:]
+        sub = args[0].lower() if args else ""
+
+        if sub == "clear":
+            n = len(self._bad_images)
+            self._bad_images.clear()
+            self._save_bad()
+            yield event.plain_result(f"已清空违规图库（{n} 条），这些图会重新检测。")
+            return
+
+        if sub == "del" and len(args) >= 2:
+            prefix = args[1].strip().lower()
+            hit = [k for k in self._bad_images if k.startswith(prefix)]
+            if not hit:
+                yield event.plain_result(f"没有哈希以 {prefix} 开头的记录。")
+                return
+            for k in hit:
+                self._bad_images.pop(k, None)
+            self._save_bad()
+            yield event.plain_result(
+                f"已删除 {len(hit)} 条，剩余 {len(self._bad_images)} 条。"
+            )
+            return
+
+        if sub == "prune":
+            stale = [k for k, r in self._bad_images.items() if r.get("sig") != cur]
+            for k in stale:
+                self._bad_images.pop(k, None)
+            self._save_bad()
+            yield event.plain_result(
+                f"已清理 {len(stale)} 条因规则变更失效的记录，"
+                f"剩余 {len(self._bad_images)} 条。"
+            )
+            return
+
+        # 默认：列出
+        if not self._bad_images:
+            yield event.plain_result("违规图库为空。")
+            return
+
+        lines = [f"违规图库 {len(self._bad_images)} 条（当前规则指纹 {cur}）"]
+        stale = 0
+        for k, r in sorted(
+            self._bad_images.items(), key=lambda kv: -kv[1].get("ts", 0)
+        )[:20]:
+            ok = r.get("sig") == cur
+            if not ok:
+                stale += 1
+            ts = time.strftime("%m-%d %H:%M", time.localtime(r.get("ts", 0)))
+            lines.append(
+                f"{k[:12]}…  {ts}  {r.get('kind') or '?'}"
+                + ("" if ok else "  [已失效]")
+            )
+        if len(self._bad_images) > 20:
+            lines.append(f"…另有 {len(self._bad_images) - 20} 条")
+        if stale:
+            lines.append(f"其中 {stale} 条因规则变更失效，发 /doxxbad prune 清理")
+        lines.append("删除单条：/doxxbad del <哈希前缀>")
+        yield event.plain_result("\n".join(lines))

@@ -11,6 +11,9 @@
 3. **不要在压平空白后的串上匹配号码**。跨行拼接会把
    「138001\\n38000」拼成合法手机号。号码只在保留换行的文本上匹配。
 4. **抵抗绕过**：全角、零宽、空格拆字。但这些归一化只作用于词表匹配。
+5. **构造号不是隐私**。测试号、连号批次、全同尾数这类号码不指向任何
+   真人，判 high 只会把「正在测自己系统的人」禁言。它们降 medium 留证，
+   但真正的号码照旧 high —— 见 `_is_synthetic_phone`。
 
 所有规则都是纯函数，不依赖 AstrBot，便于单测。
 """
@@ -101,6 +104,116 @@ _ID15 = re.compile(
 
 # 中国大陆手机号
 _PHONE = re.compile(r"(?<![0-9])1[3-9]\d{9}(?![0-9])")
+
+
+# ---------------------------------------------------------------- 测试号 / 构造号
+
+# 中国大陆**不存在**「四家运营商各有一个测试号」这回事，别按传言写白名单：
+#   - 中国广电**确实**公布过内部测试号段：19210701 段，2021 年 5G 友好用户
+#     放号测试，实放 19210701001~19210701100 共 100 个。
+#   - 中国移动 / 联通 / 电信**从未公布**任何内部测试号段。
+#   - 常被当成「移动测试号」的 13800138000 其实是**充值热线**（2025-02-28
+#     起停用），不是测试号；148/197 等也只是普通网号，不是测试专用。
+#
+# 所以判定不靠运营商名单（查不全也维护不动），也不看**任何文字措辞**——
+# 「这是测试号」谁都能写，按语境放行等于给真开盒留一道后门。
+# 只认号码本身的**结构证据**：
+#   1. 后 8 位全相同（13800000000 / 13888888888）
+#   2. 同一批里前缀相同、尾号连续递增（…000/…001/…002）
+#   3. 同一批里 (前 3 位, 后 3 位) 成组重复 ≥3 个 —— 批量生成常固定首尾
+#   4. 公开的短信中心号码（见 `_is_smsc`）
+# 外加一个官方公布过的测试号段（广电）。命中即降 medium：留证、计数，不处置。
+#
+# 注意 13800138000 **不在**名单里：它是中国移动真实分配的充值热线
+# （2025-02-28 停用），属于真实号码而非测试号。业内拿它做联调，是因为
+# 它不指向个人，不是因为它被官方定义成「测试号」。
+
+#: 官方公布过的测试号段前缀（前 8 位）。
+KNOWN_TEST_PREFIXES = (
+    "19210701",  # 中国广电 2021 年 5G 内部友好用户放号测试段
+)
+
+# 短信中心号码（SMSC）：公开的运营商服务设备号，不指向任何个人，
+# 拿它做联调是正当用法。它去掉 +86 后也是 11 位、落在普通手机号正则里，
+# 不单独识别就会被判成泄露隐私：
+#   中国移动 +8613800XYZ500，XYZ 是区号（不足三位后面补零）
+#     北京 010 -> 100 -> 13800100500，深圳 0755 -> 755 -> 13800755500
+#   中国联通 +8613010SSS500，SSS 是省分公司序列号
+#     北京 13010112500，上海 13010314500
+# 中国电信 CDMA 的短信中心号内置不可改、中国广电未公开格式，都不收。
+_SMSC_MOBILE = re.compile(r"^13800\d{3}500$")
+_SMSC_UNICOM = re.compile(r"^13010\d{3}500$")
+
+
+def _is_smsc(num: str) -> bool:
+    """判断是否为公开的短信中心号码（运营商服务设备，非个人号）。
+
+    Args:
+        num: 11 位纯数字手机号。
+
+    Returns:
+        True 表示这是移动/联通的短信中心号码。
+    """
+    return bool(_SMSC_MOBILE.match(num) or _SMSC_UNICOM.match(num))
+
+
+def _is_synthetic_phone(num: str) -> bool:
+    """判断号码是否明显由人工构造，而不是某个真人的号码。
+
+    只认结构证据，不认运营商名单（四大运营商里只有中国广电公布过测试号段）。
+
+    Args:
+        num: 11 位纯数字手机号。
+
+    Returns:
+        True 表示该号码不可能指向真实用户。
+    """
+    if num[:8] in KNOWN_TEST_PREFIXES:
+        return True
+    # 后 8 位全相同：13800000000 / 13888888888
+    if len(set(num[3:])) == 1:
+        return True
+    return False
+
+
+def _phone_batch_synthetic(nums: list[str]) -> bool:
+    """同一条消息里出现一批人工构造的号码。
+
+    真开盒是一次泄露一两个具体的人，不会一口气贴六个同号段连号，
+    也不会贴三个「前三位和后三位都一样、只有中间不同」的号码。
+    这两种形状只有批量生成才会出现。
+
+    判据（都要 ≥3 个，压住偶然）：
+      - 同 8 位前缀 + 尾号连续递增
+      - 同 (前 3 位, 后 3 位) 组合重复
+
+    Args:
+        nums: 本条消息命中的全部手机号。
+
+    Returns:
+        True 表示这一批是构造出来的。
+    """
+    if len(nums) < 3:
+        return False
+
+    by_prefix: dict[str, list[int]] = {}
+    for n in nums:
+        by_prefix.setdefault(n[:8], []).append(int(n[8:]))
+    for tails in by_prefix.values():
+        uniq = sorted(set(tails))
+        # 至少 3 个不同尾号，且跨度不超过数量的 3 倍（排除碰巧同前缀）
+        if len(uniq) >= 3 and uniq[-1] - uniq[0] <= max(3, len(uniq) * 3):
+            return True
+
+    # 批量生成常把首尾固定住，只改中间几位
+    slots: dict[tuple[str, str], int] = {}
+    for n in nums:
+        key = (n[:3], n[-3:])
+        slots[key] = slots.get(key, 0) + 1
+    if any(c >= 3 for c in slots.values()):
+        return True
+
+    return False
 
 # 银行卡 16-19 位（误报高，默认关）
 _BANK = re.compile(r"(?<![0-9])\d{16,19}(?![0-9])")
@@ -274,8 +387,20 @@ def check_text(
                 hits.append(Hit("id_card_15", _mask(m.group()), "medium"))
 
     if phone:
-        for m in _PHONE.finditer(norm):
-            hits.append(Hit("phone", _mask(m.group())))
+        nums = [m.group() for m in _PHONE.finditer(norm)]
+        # 整条消息里的一批号码先整体判一次：连号/同首尾批次说明是构造的
+        batch_synthetic = _phone_batch_synthetic(nums)
+        for num in nums:
+            if _is_smsc(num):
+                # 公开的运营商短信中心号，不指向个人
+                hits.append(Hit("phone_smsc", _mask(num), "medium"))
+            elif _is_synthetic_phone(num) or batch_synthetic:
+                # 结构上就是构造号，不可能是谁的隐私；留 medium 便于排查
+                hits.append(Hit("phone_synthetic", _mask(num), "medium"))
+            else:
+                # 注意：这里**不读任何文字措辞**。「这是测试号」谁都能写，
+                # 按语境放行等于给真开盒留后门。只有号码结构能作为证据。
+                hits.append(Hit("phone", _mask(num)))
 
     if bank_card:
         for m in _BANK.finditer(norm):

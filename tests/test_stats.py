@@ -82,7 +82,7 @@ class TestDumpStats(unittest.TestCase):
 
     def test_no_zero_division(self):
         """OCR 成功 0 张时平均耗时不能除零。"""
-        g = self._make({"img": 3, "ocr_fail": 3})
+        g = self._make({"img": 3, "ocr_empty": 3})
         g._dump_stats()
         self.assertEqual(g._stats, {})
 

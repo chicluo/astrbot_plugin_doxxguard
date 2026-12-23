@@ -151,7 +151,9 @@ class DoxxGuard(star.Star):
             "[doxxguard] 本轮统计："
             f"文本 {text_n} 条（违规 {int(s.get('text_hit', 0))}，"
             f"仅记录 {int(s.get('text_soft', 0))}） | "
-            f"图片 {img_n} 张（OCR 成功 {ocr_ok}，失败 {int(s.get('ocr_fail', 0))}，"
+            f"图片 {img_n} 张（OCR 成功 {ocr_ok}，"
+            f"无文字 {int(s.get('ocr_empty', 0))}，"
+            f"异常 {int(s.get('ocr_error', 0))}，"
             f"过小跳过 {int(s.get('ocr_tiny', 0))}，"
             f"低置信 {int(s.get('ocr_lowconf', 0))}，"
             f"违规 {int(s.get('img_hit', 0))}，仅记录 {int(s.get('img_soft', 0))}，"
@@ -794,10 +796,11 @@ class DoxxGuard(star.Star):
                 if ocr_text:
                     self._bump("ocr_ok")
                 else:
-                    self._bump("ocr_fail")
+                    # 空文本 = 图里没有可识别文字（照片/表情包/纯图），不是引擎故障
+                    self._bump("ocr_empty")
             except Exception as e:
                 ocr_text, conf = "", 0.0
-                self._bump("ocr_fail")
+                self._bump("ocr_error")
                 logger.warning(f"[doxxguard] OCR 异常：{e}")
             if ocr_text:
                 verdict["text"] = ocr_text[:500]

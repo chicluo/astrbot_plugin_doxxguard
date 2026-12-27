@@ -2,7 +2,26 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，版本号为 semver 格式（兼容 PEP 440）。
 
-## [0.1.0-beta.13] - 2026-12-28
+## [0.1.0-beta.14] - 2026-12-28
+
+### 修复：市场审核 import 失败（plugin_import_failed）
+
+市场确定性检查跑**最低稳定版 4.10.0**，报：
+
+```
+cannot import name 'get_astrbot_plugin_data_path' from
+'astrbot.core.utils.astrbot_path'
+```
+
+`get_astrbot_plugin_data_path()` 是 4.30 才加的内部函数，而 `metadata.yaml`
+声明的是 `astrbot_version: ">=4.10.0"`——声明能装的旧版本根本 import 不了。
+这个依赖从 beta.6 就在，只是本机一直是 4.30.5，所以从没暴露。
+
+改法：不再 import 那个函数，改用 4.10 就有的 `get_astrbot_data_path()` 拼
+`plugin_data`；两者在 4.30.5 上解析到同一路径（已实测比对）。取不到时按
+`ASTRBOT_ROOT` / 当前工作目录兜底，保证旧版和新版都能落到同一个数据目录。
+
+数据目录不变，`bad_images.json` / `events.jsonl` 原地不动。
 
 统计口径拆分：OCR 的「失败」拆成「无文字」和「异常」；同时把统计行里两处同名的
 「违规」分开命名。判定逻辑没有改动。

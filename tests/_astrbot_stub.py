@@ -141,6 +141,9 @@ def install() -> None:
     utils.__path__ = []
     astrbot_path = types.ModuleType("astrbot.core.utils.astrbot_path")
     astrbot_path.get_astrbot_plugin_data_path = lambda: "."
+    # 插件主实现已改用 4.10 就有的公开函数（get_astrbot_plugin_data_path
+    # 是 4.30 才加的，市场审核环境跑 4.10 会 import 失败）。
+    astrbot_path.get_astrbot_data_path = lambda: "."
     utils.astrbot_path = astrbot_path
 
     astrbot.api = api

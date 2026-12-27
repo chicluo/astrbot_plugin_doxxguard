@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -28,7 +29,6 @@ from astrbot.api import AstrBotConfig, logger, star
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import At, Image, Plain
 from astrbot.core.platform.message_type import MessageType
-from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
 from . import image_check, qq_action, text_rules
 
@@ -41,8 +41,25 @@ ACTION_ACT = "act"
 MAX_MUTE_SECONDS = 30 * 86400
 
 
+def _plugin_data_root() -> Path:
+    """<AstrBot>/data/plugin_data，兼容 4.10 起的各版本。
+
+    别用 get_astrbot_plugin_data_path()：它是 4.30 才有的内部函数，市场审核
+    环境跑最低稳定版 4.10.0，import 直接就 plugin_import_failed
+    （2026-12-28 实际被拦一次）。这里只用 4.10 就有的 get_astrbot_data_path()。
+    """
+    try:
+        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+
+        return Path(get_astrbot_data_path()) / "plugin_data"
+    except Exception:
+        # 极端兜底：老版本或结构变动时按 ASTRBOT_ROOT / 当前工作目录推。
+        root = os.environ.get("ASTRBOT_ROOT") or os.getcwd()
+        return Path(root) / "data" / "plugin_data"
+
+
 def _data_dir() -> Path:
-    d = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
+    d = _plugin_data_root() / PLUGIN_NAME
     d.mkdir(parents=True, exist_ok=True)
     return d
 

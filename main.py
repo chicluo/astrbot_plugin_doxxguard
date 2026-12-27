@@ -147,20 +147,26 @@ class DoxxGuard(star.Star):
         avg = ocr_ms / ocr_ok if ocr_ok else 0
         fwd_t = int(s.get("fwd_text", 0))
         fwd_i = int(s.get("fwd_img", 0))
+        # 「处置」提到最前面：这是唯一需要人一眼看到的数字，埋在行尾会被
+        # 一长串括号淹掉。文本/图片两侧的「违规」也必须分开叫名字——原先
+        # 两处都叫「违规」，看日志时极易把文本违规当成图片违规（2026-12-28
+        # 实际看岔过一次）。
         logger.info(
             "[doxxguard] 本轮统计："
-            f"文本 {text_n} 条（违规 {int(s.get('text_hit', 0))}，"
+            f"处置 {int(s.get('acted', 0))} | "
+            f"文本 {text_n} 条（文本违规 {int(s.get('text_hit', 0))}，"
             f"仅记录 {int(s.get('text_soft', 0))}） | "
             f"图片 {img_n} 张（OCR 成功 {ocr_ok}，"
             f"无文字 {int(s.get('ocr_empty', 0))}，"
             f"异常 {int(s.get('ocr_error', 0))}，"
             f"过小跳过 {int(s.get('ocr_tiny', 0))}，"
             f"低置信 {int(s.get('ocr_lowconf', 0))}，"
-            f"违规 {int(s.get('img_hit', 0))}，仅记录 {int(s.get('img_soft', 0))}，"
+            f"图片违规 {int(s.get('img_hit', 0))}，"
+            f"仅记录 {int(s.get('img_soft', 0))}，"
             f"已知违规 {int(s.get('img_known', 0))}）| "
             f"OCR 平均 {avg:.0f} ms 总计 {ocr_ms / 1000:.1f} s | "
             f"合并转发 {fwd_t} 条/{fwd_i} 图 | "
-            f"重复跳过 {int(s.get('img_dup', 0))} | 处置 {int(s.get('acted', 0))}"
+            f"重复跳过 {int(s.get('img_dup', 0))}"
         )
         self._stats = {}
 

@@ -2,6 +2,27 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，版本号为 semver 格式（兼容 PEP 440）。
 
+## [0.1.0-beta.15] - 2026-12-28
+
+### 修复：市场审核配置类型不受支持（dict）
+
+市场确定性检查跑 4.10.0，报：
+
+```
+不受支持的配置类型 dict。支持的类型有：
+dict_keys(['int', 'float', 'bool', 'string', 'text', 'list', 'object'])
+```
+
+4.10.0 的 `DEFAULT_VALUE_MAP` 没有 `dict`（4.30 才加），而 `_conf_schema.json`
+里有 3 个键用了 `dict`：`text_rules`、`alert_openids`、`platform_credentials`。
+
+改法：
+
+- `text_rules` → `object` + 固定 `items`（四个 bool，语义不变）
+- `alert_openids` / `platform_credentials` → `string` 存 JSON；插件读取时用
+  `_as_dict()` 同时接受旧 dict 和新 JSON 字符串，已有配置不会被清空
+- 已用真实 4.30.5 `AstrBotConfig` 验证：升级后旧的 2 条 `alert_openids` 完整保留
+
 ## [0.1.0-beta.14] - 2026-12-28
 
 ### 修复：市场审核 import 失败（plugin_import_failed）
@@ -22,6 +43,8 @@ cannot import name 'get_astrbot_plugin_data_path' from
 `ASTRBOT_ROOT` / 当前工作目录兜底，保证旧版和新版都能落到同一个数据目录。
 
 数据目录不变，`bad_images.json` / `events.jsonl` 原地不动。
+
+## [0.1.0-beta.13] - 2026-12-28
 
 统计口径拆分：OCR 的「失败」拆成「无文字」和「异常」；同时把统计行里两处同名的
 「违规」分开命名。判定逻辑没有改动。

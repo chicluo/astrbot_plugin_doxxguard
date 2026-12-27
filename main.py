@@ -71,6 +71,26 @@ def _load_json(path: Path, default):
         return default
 
 
+def _as_dict(value) -> dict:
+    """把配置里的映射读成 dict，兼容旧 dict 和新 JSON 字符串。
+
+    4.10 的配置 schema 没有 dict 类型，动态键值表只能用 string 存 JSON；
+    老配置里这些项仍是 dict，不能因为升级就丢掉。
+    """
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
 def _append_jsonl(path: Path, obj: dict) -> None:
     """追加一条留证。序列化失败要打日志，不能静默吞掉。"""
     try:
@@ -305,7 +325,7 @@ class DoxxGuard(star.Star):
             adapter = self.context.get_platform_inst(pid)
         except Exception:
             pass
-        creds = self._cfg("platform_credentials", {}) or {}
+        creds = _as_dict(self._cfg("platform_credentials", {}))
         appid = ""
         secret = ""
         if isinstance(creds, dict):
@@ -984,7 +1004,7 @@ class DoxxGuard(star.Star):
             # alert_openids 是 {平台实例ID: openid}，必须拼成
             # <实例ID>:FriendMessage:<openid> 才是合法 umo。
             # 直接把 openid 当 umo 会抛 ValueError，被吞成「推送失败」。
-            raw = self._cfg("alert_openids", {}) or {}
+            raw = _as_dict(self._cfg("alert_openids", {}))
             if isinstance(raw, dict):
                 for pid, openid in raw.items():
                     if pid and openid:
